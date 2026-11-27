@@ -1,0 +1,11 @@
+# Local runtime config & OS artifacts
+.DS_Store
+Thumbs.db
+netpulse-targets.json
+*.pcap
+*.log
+
+# Compiled binaries & archives (use GitHub Releases or ./build.sh to produce)
+dist/*.exe
+dist/*.zip
+dist/netpulse-darwin

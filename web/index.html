@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetPulse · 极简本机出口流量与审计台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimalist Sticky Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-text">
+          <span class="brand-name">NetPulse</span>
+          <span class="live-dot" id="connPill"><i class="dot"></i>LIVE</span>
+          <span class="brand-host" id="hostInfo">连接中...</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="egress" role="tab">出口统计与目标</button>
+        <button class="nav-tab" data-tab="audit" role="tab">
+          异常流量审计
+          <span class="tab-pill hidden" id="auditCountBadge">0</span>
+        </button>
+        <button class="nav-tab" data-tab="packets" role="tab">
+          实时抓包分析
+          <span class="tab-pill" id="pktCountBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <span class="mode-tag" id="captureModeBadge">初始化</span>
+        <select id="ifaceSelect" class="select-clean" title="切换监听网卡"></select>
+        <button id="btnPause" class="btn-clean" title="暂停/恢复抓包">暂停</button>
+        <button id="btnClear" class="btn-clean" title="清空当前统计与抓包">清空</button>
+        <div class="dropdown">
+          <button id="btnExportMenu" class="btn-clean">导出 ▾</button>
+          <div class="dropdown-menu hidden" id="exportMenu">
+            <button id="btnExportPcap">导出 .pcap (Wireshark)</button>
+            <button id="btnExportJson">导出 .json (结构化数据)</button>
+          </div>
+        </div>
+        <button id="btnTheme" class="btn-clean btn-icon" title="切换深色 / 浅色极简主题">◐</button>
+        <button id="btnSettings" class="btn-clean btn-icon" title="偏好设置">⚙</button>
+      </div>
+    </header>
+
+    <!-- Feather-Light Always-Visible Hardware Status Strip (Intel / AMD / Apple / NVIDIA universal) -->
+    <div class="hw-strip">
+      <div class="hw-strip-inner">
+        <div class="hw-item">
+          <span class="hw-k">CPU</span>
+          <strong class="hw-v" id="hwCpuVal">--%</strong>
+          <span class="hw-bar"><i id="hwCpuBar"></i></span>
+        </div>
+        <div class="hw-item">
+          <span class="hw-k">GPU</span>
+          <strong class="hw-v" id="hwGpuVal">--%</strong>
+          <span class="hw-bar"><i id="hwGpuBar"></i></span>
+        </div>
+        <div class="hw-item">
+          <span class="hw-k">内存</span>
+          <strong class="hw-v" id="hwMemVal">--%</strong>
+          <span class="hw-sub" id="hwMemSub">-- / -- GB</span>
+        </div>
+        <div class="hw-item" id="hwTempItem">
+          <span class="hw-k">温度 / 风扇</span>
+          <strong class="hw-v" id="hwThermalVal">--</strong>
+        </div>
+        <div class="hw-item">
+          <span class="hw-k">实时吞吐</span>
+          <strong class="hw-v accent-out" id="hwNetOut">↑ 0 B/s</strong>
+          <span class="hw-sub" id="hwNetIn">↓ 0 B/s</span>
+        </div>
+        <div class="hw-item hw-culprit" id="hwCulpritText">头号占用: --</div>
+        <button class="btn-link" id="btnToggleHwDrawer">硬件详情 / Top 进程 ▾</button>
+      </div>
+
+      <!-- Expandable Minimal Hardware Drawer (only opened when fan gets loud!) -->
+      <div class="hw-drawer hidden" id="hwDrawer">
+        <div class="hw-drawer-grid">
+          <div class="hw-chart-box">
+            <div class="mini-head">
+              <span>CPU / GPU / 内存 实时曲线</span>
+              <span class="muted-xs" id="hwSpecsLine">--</span>
+            </div>
+            <div class="hw-canvas-wrap"><canvas id="chartResources"></canvas></div>
+          </div>
+          <div class="hw-proc-box">
+            <div class="mini-head">
+              <span>资源占用 Top 进程（排查风扇噪声）</span>
+              <div class="seg-group" id="procSortChips">
+                <button class="seg active" data-sort="cpu">CPU</button>
+                <button class="seg" data-sort="gpu">GPU</button>
+                <button class="seg" data-sort="mem">内存</button>
+                <button class="seg" data-sort="netOut">外发</button>
+              </div>
+            </div>
+            <div class="table-scroll hw-proc-scroll">
+              <table class="clean-table">
+                <thead>
+                  <tr>
+                    <th>进程 (PID)</th>
+                    <th class="num">CPU</th>
+                    <th class="num">GPU</th>
+                    <th class="num">内存</th>
+                    <th class="num">外发速率</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="hwProcBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Settings Popover -->
+    <div id="settingsModal" class="popover hidden">
+      <div class="popover-head">
+        <strong>监控设置</strong>
+        <button id="btnCloseSettings" class="close-btn">✕</button>
+      </div>
+      <div class="popover-body">
+        <label class="toggle-row">
+          <div>
+            <div class="toggle-title">隐藏 NetPulse 自身流量</div>
+            <div class="toggle-desc">自动忽略本工具 Web 服务及查询连接</div>
+          </div>
+          <input type="checkbox" id="optHideSelf" checked />
+        </label>
+        <label class="toggle-row">
+          <div>
+            <div class="toggle-title">启用在线公网 IP 归属地解析</div>
+            <div class="toggle-desc">关闭时完全离线运行，仅使用内置内网/云商/CDN 库</div>
+          </div>
+          <input type="checkbox" id="optOnlineGeo" />
+        </label>
+      </div>
+    </div>
+
+    <!-- Target Rule Editor Modal (Ferry Server & custom targets) -->
+    <div id="targetModalBackdrop" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="popover-head">
+          <strong id="targetModalTitle">配置重点追踪目标</strong>
+          <button id="btnCloseTargetModal" class="close-btn">✕</button>
+        </div>
+        <form id="targetForm" class="modal-form">
+          <input type="hidden" id="tfId" />
+          <label class="field">
+            <span>目标名称</span>
+            <input type="text" id="tfName" class="input-clean" placeholder="例如: Ferry Server" required />
+          </label>
+          <label class="field">
+            <span>匹配 IP / 网段 CIDR / 域名关键字（逗号分隔）</span>
+            <input type="text" id="tfHosts" class="input-clean" placeholder="例如: 10.88.12.20, 10.88.0.0/16, ferry" />
+            <small class="field-hint">支持精确 IP、CIDR 网段或域名包含匹配，多个用逗号隔开</small>
+          </label>
+          <label class="field">
+            <span>限定目标端口（可选，逗号分隔）</span>
+            <input type="text" id="tfPorts" class="input-clean" placeholder="例如: 8443, 8080（留空表示匹配全部端口）" />
+          </label>
+          <label class="field">
+            <span>限定进程名（可选，逗号分隔）</span>
+            <input type="text" id="tfProcs" class="input-clean" placeholder="例如: ferry-client.exe, scp.exe（留空匹配全部进程）" />
+          </label>
+          <label class="field">
+            <span>备注说明（可选）</span>
+            <input type="text" id="tfDesc" class="input-clean" placeholder="例如: 办公区摆渡文件传输服务器" />
+          </label>
+          <div class="modal-actions">
+            <button type="button" id="btnDeleteTarget" class="btn-clean btn-danger hidden">删除规则</button>
+            <div style="flex:1"></div>
+            <button type="button" id="btnCancelTarget" class="btn-clean">取消</button>
+            <button type="submit" class="btn-clean btn-solid">保存并立即生效</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Contextual Hint Banner -->
+    <div id="hintBanner" class="hint-banner hidden">
+      <span id="hintText"></span>
+      <button id="btnDismissHint" class="close-btn">✕</button>
+    </div>
+
+    <!-- ==================== MAIN CONTENT ==================== -->
+    <main class="main-content">
+
+      <!-- ==================== TAB 1: EGRESS STATS & WATCHED TARGETS ==================== -->
+      <section id="view-egress" class="view active">
+        <!-- Summary Header + Window Picker -->
+        <div class="section-bar">
+          <div>
+            <h1 class="page-title">出口流量统计与通道去向</h1>
+            <p class="page-sub">查看流量经由哪个网卡/端口出去、发往 Ferry Server 等重点目标的流量构成</p>
+          </div>
+          <div class="seg-group" id="egressWinChips">
+            <button class="seg" data-win="60">近 60 秒</button>
+            <button class="seg active" data-win="300">近 5 分钟</button>
+            <button class="seg" data-win="86400">累计全部</button>
+          </div>
+        </div>
+
+        <!-- 4 Minimal Stat KPIs -->
+        <div class="stat-row">
+          <div class="stat-box">
+            <div class="stat-label">窗口出口总流量 (Outbound)</div>
+            <div class="stat-num accent-out" id="statOutBytes">0 B</div>
+            <div class="stat-meta" id="statOutPkts">0 包</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">窗口入口总流量 (Inbound)</div>
+            <div class="stat-num accent-in" id="statInBytes">0 B</div>
+            <div class="stat-meta" id="statInPkts">0 包</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">外发流量占比 (Out / Total)</div>
+            <div class="stat-num" id="statOutShare">0%</div>
+            <div class="stat-meta" id="statConns">活跃连接 0</div>
+          </div>
+          <div class="stat-box clickable" id="statAuditBox">
+            <div class="stat-label">异常特征显眼度 (NDR 审计)</div>
+            <div class="stat-num" id="statRiskScore">0 / 100</div>
+            <div class="stat-meta" id="statRiskLabel">常规办公特征</div>
+          </div>
+        </div>
+
+        <!-- Watched Targets Section (Ferry Server & Custom Rules) -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>重点目标追踪（Ferry Server / 指定服务器）</h2>
+              <p class="card-sub">自定义配置 IP、网段或域名，单独统计发往该目标的字节数、协议构成、端口与进程（自动保存至本地 netpulse-targets.json）</p>
+            </div>
+            <button class="btn-clean btn-solid" id="btnAddTarget">+ 添加追踪目标</button>
+          </div>
+          <div class="targets-grid" id="targetsGrid"></div>
+        </div>
+
+        <!-- 3-Column Egress Exit Breakdown ("往哪个口出去的") -->
+        <div class="egress-grid">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>本机出口网卡 / 隧道</h3>
+                <p class="card-sub">区分有线内网、Wi-Fi 与 VPN 出口</p>
+              </div>
+            </div>
+            <div class="breakdown-list" id="bdInterface"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>出口目标端口分布</h3>
+                <p class="card-sub">识别 443/80/53 与非标准出口端口</p>
+              </div>
+            </div>
+            <div class="breakdown-list" id="bdPort"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>协议类型与去向分区</h3>
+                <p class="card-sub">TLS / HTTP 明文 / QUIC / DNS 占比</p>
+              </div>
+            </div>
+            <div class="breakdown-list" id="bdProtocol"></div>
+          </div>
+        </div>
+
+        <!-- Minimalist Flow Sankey (Process -> Destination -> Org) -->
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>出口流量流向图（本地进程 ──▶ 目标域名 / IP ──▶ 归属地 / 组织）</h3>
+              <p class="card-sub">悬停高亮链路，点击任意进程或域名节点立即查看对应数据包</p>
+            </div>
+            <div class="seg-group" id="flowDirChips">
+              <button class="seg active" data-dir="out">仅出口</button>
+              <button class="seg" data-dir="in">仅入口</button>
+              <button class="seg" data-dir="all">全部</button>
+            </div>
+          </div>
+          <div class="sankey-wrap">
+            <canvas id="sankeyMain"></canvas>
+            <div id="sankeyTooltip" class="canvas-tooltip hidden"></div>
+          </div>
+        </div>
+
+        <!-- Bottom 2-column Top Talkers -->
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3>外发进程排行</h3>
+              <span class="muted-xs">点击行筛选该进程抓包</span>
+            </div>
+            <div class="table-scroll compact-scroll">
+              <table class="clean-table clickable-rows">
+                <thead>
+                  <tr>
+                    <th>进程</th>
+                    <th class="num">外发包数</th>
+                    <th class="num">外发字节</th>
+                    <th class="num">占比</th>
+                  </tr>
+                </thead>
+                <tbody id="topProcBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>外发目标域名 / IP 排行</h3>
+              <span class="muted-xs">点击行筛选该目标抓包</span>
+            </div>
+            <div class="table-scroll compact-scroll">
+              <table class="clean-table clickable-rows">
+                <thead>
+                  <tr>
+                    <th>目标域名 / IP</th>
+                    <th>辅助地址</th>
+                    <th class="num">外发字节</th>
+                    <th class="num">占比</th>
+                  </tr>
+                </thead>
+                <tbody id="topDestBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: ANOMALY & DETECTABILITY AUDIT ==================== -->
+      <section id="view-audit" class="view">
+        <div class="section-bar">
+          <div>
+            <h1 class="page-title">出口流量行为审计（异常特征自检）</h1>
+            <p class="page-sub">参考开源威胁分析项目 RITA / Zeek 规则，客观评估当前本机流量是否包含易被公司 NDR / DLP 关注的异常模式</p>
+          </div>
+          <div class="seg-group" id="auditWinChips">
+            <button class="seg" data-win="60">近 60 秒</button>
+            <button class="seg active" data-win="300">近 5 分钟</button>
+            <button class="seg" data-win="1800">近 30 分钟</button>
+          </div>
+        </div>
+
+        <!-- Audit Verdict Banner -->
+        <div class="card audit-hero" id="auditHero">
+          <div class="audit-score-ring">
+            <div class="audit-score-num" id="auditScoreNum">0</div>
+            <div class="audit-score-cap">显眼度评分</div>
+          </div>
+          <div class="audit-verdict">
+            <div class="audit-verdict-title" id="auditVerdictTitle">正在分析流量特征...</div>
+            <p class="audit-verdict-desc" id="auditVerdictDesc">--</p>
+            <div class="audit-meta-row" id="auditMetaRow"></div>
+          </div>
+        </div>
+
+        <!-- Audit Rules Reference Strip -->
+        <div class="rule-chips-row">
+          <span class="rule-pill"><strong>周期心跳 (Beaconing)</strong> · 检测固定间隔轮询 CV &lt; 0.22</span>
+          <span class="rule-pill"><strong>上传占比失衡</strong> · 外发占比 ≥ 85% 持续外传</span>
+          <span class="rule-pill"><strong>非标出口端口</strong> · 80/443/53 等常规口以外外联</span>
+          <span class="rule-pill"><strong>裸公网 IP 直连</strong> · 无 DNS / TLS SNI 直接连公网 IP</span>
+          <span class="rule-pill"><strong>明文 HTTP 外发</strong> · 请求头与载荷未加密</span>
+          <span class="rule-pill"><strong>高熵 DNS 子域</strong> · 香农熵 ≥ 3.65 或超长随机前缀</span>
+        </div>
+
+        <!-- Signals Table -->
+        <div class="card">
+          <div class="card-head">
+            <h3>检测到的特征信号明细</h3>
+            <span class="muted-xs">仅展示客观统计学特征，点击「核查抓包」定位原始数据包</span>
+          </div>
+          <div class="table-scroll">
+            <table class="clean-table">
+              <thead>
+                <tr>
+                  <th>等级</th>
+                  <th>特征规则</th>
+                  <th>进程</th>
+                  <th>目标</th>
+                  <th>量化依据</th>
+                  <th>为什么会被监测关注</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="auditSignalsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: LIVE PACKET CAPTURE & INSPECTOR ==================== -->
+      <section id="view-packets" class="view">
+        <div class="card filter-bar">
+          <div class="filter-row">
+            <div class="seg-group" id="pktDirChips">
+              <button class="seg active" data-dir="out">仅出口</button>
+              <button class="seg" data-dir="in">仅入口</button>
+              <button class="seg" data-dir="all">全部</button>
+            </div>
+
+            <div class="seg-group" id="pktProtoChips">
+              <button class="seg active" data-proto="">全部协议</button>
+              <button class="seg" data-proto="TLS">TLS</button>
+              <button class="seg" data-proto="HTTP">HTTP</button>
+              <button class="seg" data-proto="DNS">DNS</button>
+              <button class="seg" data-proto="QUIC">QUIC</button>
+              <button class="seg" data-proto="TCP">TCP</button>
+              <button class="seg" data-proto="UDP">UDP</button>
+            </div>
+
+            <select id="pktMinSize" class="select-clean" title="最小包大小">
+              <option value="0">所有包大小</option>
+              <option value="200">&gt; 200 B</option>
+              <option value="1024">&gt; 1 KB</option>
+              <option value="4096">&gt; 4 KB</option>
+            </select>
+
+            <input type="text" id="pktSearch" class="input-clean flex-grow" placeholder="搜索进程 / PID / 域名 / IP / 端口 / 载荷明文..." />
+            <button id="btnResetFilters" class="btn-clean">重置</button>
+          </div>
+          <div id="activeFilterTags" class="active-filter-tags hidden"></div>
+        </div>
+
+        <div class="packets-workspace">
+          <div class="card pkt-list-panel">
+            <div class="card-head compact-head">
+              <div class="pkt-stats-inline">
+                <span>已显示 <strong id="pktShownCount">0</strong> 条</span>
+                <span class="sep">·</span>
+                <span>累计 <strong id="pktTotalCount">0</strong> 包</span>
+                <span class="sep">·</span>
+                <label class="inline-check"><input type="checkbox" id="optAutoScroll" checked /> 跟随最新</label>
+              </div>
+              <span class="muted-xs">点击任意行查看包体明文与 Hex</span>
+            </div>
+            <div class="table-scroll pkt-main-scroll" id="pktScrollBox">
+              <table class="clean-table clickable-rows">
+                <thead>
+                  <tr>
+                    <th class="num">#</th>
+                    <th>时间</th>
+                    <th>方向</th>
+                    <th>出口网卡</th>
+                    <th>进程</th>
+                    <th>协议</th>
+                    <th>目标域名 / IP:端口</th>
+                    <th class="num">包大小</th>
+                    <th>内容摘要</th>
+                  </tr>
+                </thead>
+                <tbody id="pktTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside class="card inspector-panel">
+            <div class="card-head compact-head">
+              <h3 id="inspTitle">数据包检查器</h3>
+              <button id="btnCloseInspector" class="close-btn" title="关闭详情">✕</button>
+            </div>
+            <div class="inspector-body" id="inspectorBody">
+              <div class="empty-state">
+                <div>点击左侧任意数据包</div>
+                <div class="muted-xs">查看源进程路径、出口网卡、TLS SNI、DNS/HTTP 解码、UTF-8 明文及 Hex+ASCII 字节内容</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
