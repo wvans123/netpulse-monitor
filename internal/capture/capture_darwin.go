@@ -94,12 +94,29 @@ func (d *darwinCapture) ActiveConnections() []model.SocketOwner {
 	return out
 }
 
+func (d *darwinCapture) DetectProxy() model.ProxyConfigInfo {
+	info := model.ProxyConfigInfo{}
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			info.EnvProxy = fmt.Sprintf("%s=%s", k, v)
+			break
+		}
+	}
+	return info
+}
+
+func (d *darwinCapture) ReadNICRates() (float64, float64, bool) {
+	return 0, 0, false
+}
+
 func (d *darwinCapture) StartCapture(
 	ctx context.Context,
 	preferredMode string,
 	iface string,
+	selfPort uint16,
 	onPacket func(rawIP []byte),
 	onConnEvent func(ev model.PacketEvent),
+	onModeUpdate func(mode, modeLabel, hint string),
 ) (string, string, string, string) {
 	go d.pollLsof(ctx)
 
@@ -250,10 +267,11 @@ func (d *darwinCapture) runConnFallback(ctx context.Context, onConnEvent func(mo
 					RemoteIP:    c.RemoteIP,
 					RemotePort:  c.RemotePort,
 					Geo:         geoRes.Lookup(c.RemoteIP, ""),
-					Size:        64,
-					PID:         c.PID,
-					ProcessName: c.ProcessName,
-					Summary:     fmt.Sprintf("活跃连接 [%s]", c.State),
+					Size:          0,
+					SizeEstimated: true,
+					PID:           c.PID,
+					ProcessName:   c.ProcessName,
+					Summary:       fmt.Sprintf("活跃连接 [%s]（无 BPF 权限，无法读取单包字节）", c.State),
 				})
 			}
 		}

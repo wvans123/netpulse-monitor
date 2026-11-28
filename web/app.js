@@ -5,54 +5,49 @@ import {
   formatRate,
   formatTime,
 } from './charts.js';
-import { SankeyFlowRenderer } from './flow.js';
 import { renderPacketInspector } from './inspector.js';
 
 const state = {
-  tab: 'egress',
+  tab: 'overview',
   hwDrawerOpen: false,
   status: null,
   system: null,
   history: [],
   egress: null,
   anomalies: null,
-  flow: null,
   egressWindow: 300,
   auditWindow: 300,
-  flowDirection: 'out',
+  activeTargetId: 'ferry-server',
+  bdTab: 'dest',
   packets: [],
   selectedPacketId: null,
   procSort: 'cpu',
   hintDismissed: false,
+  shutdownDone: false,
   filters: {
     direction: 'out',
     protocol: '',
     search: '',
     process: '',
     pid: 0,
-    minSize: 0,
   },
 };
 
 const $ = (id) => document.getElementById(id);
-
-let sankeyMain = null;
 let eventSource = null;
 
 function init() {
   initTheme();
   bindNavigation();
   bindControls();
-  bindTargetModal();
-  initSankey();
+  bindModals();
   bootstrapData();
   connectSSE();
 
-  // Refresh egress, flow, and audit periodically (lightweight 2.5s cadence)
   setInterval(() => {
-    if (state.tab === 'egress') {
+    if (state.shutdownDone) return;
+    if (state.tab === 'overview') {
       fetchEgress();
-      fetchFlow();
       fetchAnomalies();
     } else if (state.tab === 'audit') {
       fetchAnomalies();
@@ -61,7 +56,6 @@ function init() {
 
   window.addEventListener('resize', () => {
     if (state.hwDrawerOpen) renderHardwareChart();
-    if (sankeyMain) { sankeyMain.computeLayout(); sankeyMain.render(); }
   });
 }
 
@@ -72,15 +66,7 @@ function initTheme() {
   $('btnTheme').addEventListener('click', () => {
     const isLight = document.body.classList.toggle('theme-light');
     localStorage.setItem('netpulse-theme', isLight ? 'light' : 'dark');
-    if (sankeyMain) sankeyMain.render();
     if (state.hwDrawerOpen) renderHardwareChart();
-  });
-}
-
-function initSankey() {
-  sankeyMain = new SankeyFlowRenderer($('sankeyMain'), $('sankeyTooltip'), (node) => {
-    if (node.col === 0) jumpToPacketsWithFilter({ process: node.label, pid: node.pid || 0, search: '' });
-    else jumpToPacketsWithFilter({ search: node.label, process: '', pid: 0 });
   });
 }
 
@@ -95,25 +81,16 @@ function switchTab(tab) {
   state.tab = tab;
   document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${tab}`));
-
-  requestAnimationFrame(() => {
-    if (tab === 'egress') {
-      fetchEgress();
-      fetchFlow();
-      if (sankeyMain) sankeyMain.setData(state.flow);
-    } else if (tab === 'audit') {
-      fetchAnomalies();
-    } else if (tab === 'packets') {
-      fetchPackets();
-    }
-  });
+  if (tab === 'overview') { fetchEgress(); fetchAnomalies(); }
+  else if (tab === 'audit') fetchAnomalies();
+  else if (tab === 'packets') fetchPackets();
 }
 
 function bindControls() {
-  $('btnToggleHwDrawer').addEventListener('click', () => {
+  $('btnToggleHw').addEventListener('click', () => {
     state.hwDrawerOpen = !state.hwDrawerOpen;
     $('hwDrawer').classList.toggle('hidden', !state.hwDrawerOpen);
-    $('btnToggleHwDrawer').textContent = state.hwDrawerOpen ? '收起硬件详情 ▴' : '硬件详情 / Top 进程 ▾';
+    $('btnToggleHw').textContent = state.hwDrawerOpen ? '收起进程 ▴' : '展开进程 ▾';
     if (state.hwDrawerOpen) {
       requestAnimationFrame(() => {
         renderHardwareChart();
@@ -145,8 +122,19 @@ function bindControls() {
       renderPacketTable();
       renderPacketInspector($('inspectorBody'), null);
       fetchEgress();
-      fetchFlow();
       fetchAnomalies();
+    }
+  });
+
+  // Settings popover
+  $('btnSettings').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('settingsModal').classList.toggle('hidden');
+  });
+  $('btnCloseSettings').addEventListener('click', () => $('settingsModal').classList.add('hidden'));
+  document.addEventListener('click', (e) => {
+    if (!$('settingsModal').contains(e.target) && e.target !== $('btnSettings')) {
+      $('settingsModal').classList.add('hidden');
     }
   });
 
@@ -157,37 +145,6 @@ function bindControls() {
       body: JSON.stringify({ interface: e.target.value }),
     });
     if (res.ok) updateStatus(await res.json());
-  });
-
-  // Export
-  $('btnExportMenu').addEventListener('click', (e) => {
-    e.stopPropagation();
-    $('exportMenu').classList.toggle('hidden');
-  });
-  document.addEventListener('click', () => $('exportMenu').classList.add('hidden'));
-
-  const buildFilterQS = () => {
-    const p = new URLSearchParams();
-    if (state.filters.direction) p.set('direction', state.filters.direction);
-    if (state.filters.protocol) p.set('protocol', state.filters.protocol);
-    if (state.filters.search) p.set('search', state.filters.search);
-    if (state.filters.process) p.set('process', state.filters.process);
-    if (state.filters.pid) p.set('pid', String(state.filters.pid));
-    if (state.filters.minSize) p.set('minSize', String(state.filters.minSize));
-    return p.toString();
-  };
-  $('btnExportPcap').addEventListener('click', () => { window.location.href = '/api/export/pcap?' + buildFilterQS(); });
-  $('btnExportJson').addEventListener('click', () => { window.location.href = '/api/export/json?' + buildFilterQS(); });
-
-  // Settings
-  $('btnSettings').addEventListener('click', (e) => {
-    e.stopPropagation();
-    $('settingsModal').classList.toggle('hidden');
-  });
-  $('btnCloseSettings').addEventListener('click', () => $('settingsModal').classList.add('hidden'));
-  $('btnDismissHint').addEventListener('click', () => {
-    state.hintDismissed = true;
-    $('hintBanner').classList.add('hidden');
   });
 
   const saveSettings = async () => {
@@ -205,21 +162,37 @@ function bindControls() {
   $('optHideSelf').addEventListener('change', saveSettings);
   $('optOnlineGeo').addEventListener('change', saveSettings);
 
-  // Window switchers
+  const buildFilterQS = () => {
+    const p = new URLSearchParams();
+    if (state.filters.direction) p.set('direction', state.filters.direction);
+    if (state.filters.protocol) p.set('protocol', state.filters.protocol);
+    if (state.filters.search) p.set('search', state.filters.search);
+    if (state.filters.process) p.set('process', state.filters.process);
+    if (state.filters.pid) p.set('pid', String(state.filters.pid));
+    return p.toString();
+  };
+  $('btnExportPcap').addEventListener('click', () => { window.location.href = '/api/export/pcap?' + buildFilterQS(); });
+  $('btnExportJson').addEventListener('click', () => { window.location.href = '/api/export/json?' + buildFilterQS(); });
+
+  $('btnDismissHint').addEventListener('click', () => {
+    state.hintDismissed = true;
+    $('hintBanner').classList.add('hidden');
+  });
+
+  // Window & Breakdown switchers
   $('egressWinChips').querySelectorAll('.seg').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.egressWindow = Number(btn.dataset.win) || 300;
       $('egressWinChips').querySelectorAll('.seg').forEach((b) => b.classList.toggle('active', b === btn));
       fetchEgress();
-      fetchFlow();
     });
   });
 
-  $('flowDirChips').querySelectorAll('.seg').forEach((btn) => {
+  $('breakdownTabs').querySelectorAll('.seg').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.flowDirection = btn.dataset.dir;
-      $('flowDirChips').querySelectorAll('.seg').forEach((b) => b.classList.toggle('active', b === btn));
-      fetchFlow();
+      state.bdTab = btn.dataset.bd;
+      $('breakdownTabs').querySelectorAll('.seg').forEach((b) => b.classList.toggle('active', b === btn));
+      renderBreakdownTable();
     });
   });
 
@@ -239,15 +212,8 @@ function bindControls() {
       fetchPackets();
     });
   });
-  $('pktProtoChips').querySelectorAll('.seg').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.filters.protocol = btn.dataset.proto;
-      syncPacketFilterUI();
-      fetchPackets();
-    });
-  });
-  $('pktMinSize').addEventListener('change', (e) => {
-    state.filters.minSize = Number(e.target.value) || 0;
+  $('pktProtoSelect').addEventListener('change', (e) => {
+    state.filters.protocol = e.target.value;
     syncPacketFilterUI();
     fetchPackets();
   });
@@ -261,7 +227,7 @@ function bindControls() {
     }, 180);
   });
   $('btnResetFilters').addEventListener('click', () => {
-    state.filters = { direction: 'out', protocol: '', search: '', process: '', pid: 0, minSize: 0 };
+    state.filters = { direction: 'out', protocol: '', search: '', process: '', pid: 0 };
     syncPacketFilterUI();
     fetchPackets();
   });
@@ -272,27 +238,47 @@ function bindControls() {
   });
 }
 
-function bindTargetModal() {
-  const openModal = (target = null) => {
-    $('targetModalTitle').textContent = target ? `编辑追踪规则 · ${target.name}` : '添加重点追踪目标';
+function bindModals() {
+  // Quit modal
+  const closeQuit = () => $('quitModalBackdrop').classList.add('hidden');
+  $('btnQuit').addEventListener('click', () => $('quitModalBackdrop').classList.remove('hidden'));
+  $('btnCancelQuit').addEventListener('click', closeQuit);
+  $('btnCancelQuitX').addEventListener('click', closeQuit);
+  $('quitModalBackdrop').addEventListener('click', (e) => { if (e.target === $('quitModalBackdrop')) closeQuit(); });
+  $('btnConfirmQuit').addEventListener('click', async () => {
+    state.shutdownDone = true;
+    closeQuit();
+    if (eventSource) eventSource.close();
+    try { await fetch('/api/shutdown', { method: 'POST' }); } catch {}
+    $('shutdownOverlay').classList.remove('hidden');
+  });
+
+  // Target editor modal
+  const openTargetModal = (target = null) => {
+    $('targetModalTitle').textContent = target ? `配置 ${target.name}` : '新建追踪目标';
     $('tfId').value = target?.id || '';
     $('tfName').value = target?.name || '';
     $('tfHosts').value = (target?.hosts || []).join(', ');
     $('tfPorts').value = (target?.ports || []).join(', ');
     $('tfProcs').value = (target?.processes || []).join(', ');
-    $('tfDesc').value = target?.description || '';
     $('btnDeleteTarget').classList.toggle('hidden', !target || target.id === 'ferry-server');
     $('targetModalBackdrop').classList.remove('hidden');
   };
-  const closeModal = () => $('targetModalBackdrop').classList.add('hidden');
+  const closeTargetModal = () => $('targetModalBackdrop').classList.add('hidden');
 
-  window.__openTargetModal = openModal;
-  $('btnAddTarget').addEventListener('click', () => openModal(null));
-  $('btnCloseTargetModal').addEventListener('click', closeModal);
-  $('btnCancelTarget').addEventListener('click', closeModal);
-  $('targetModalBackdrop').addEventListener('click', (e) => {
-    if (e.target === $('targetModalBackdrop')) closeModal();
+  $('btnAddTarget').addEventListener('click', () => openTargetModal(null));
+  $('btnEditActiveTarget').addEventListener('click', () => {
+    const cur = getActiveTargetStat()?.target || null;
+    openTargetModal(cur);
   });
+  $('btnInspectTarget').addEventListener('click', () => {
+    const st = getActiveTargetStat();
+    const term = st?.matchedHosts?.[0] || st?.target?.hosts?.[0] || '';
+    if (term) jumpToPacketsWithFilter({ search: term, process: '', pid: 0, direction: 'all' });
+  });
+  $('btnCloseTargetModal').addEventListener('click', closeTargetModal);
+  $('btnCancelTarget').addEventListener('click', closeTargetModal);
+  $('targetModalBackdrop').addEventListener('click', (e) => { if (e.target === $('targetModalBackdrop')) closeTargetModal(); });
 
   $('targetForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -302,7 +288,6 @@ function bindTargetModal() {
     const payload = {
       id: $('tfId').value.trim(),
       name: $('tfName').value.trim(),
-      description: $('tfDesc').value.trim(),
       hosts,
       ports,
       processes,
@@ -314,7 +299,7 @@ function bindTargetModal() {
       body: JSON.stringify(payload),
     });
     if (res.ok) {
-      closeModal();
+      closeTargetModal();
       fetchEgress();
     }
   });
@@ -324,10 +309,24 @@ function bindTargetModal() {
     if (!id) return;
     const res = await fetch('/api/targets/' + encodeURIComponent(id), { method: 'DELETE' });
     if (res.ok) {
-      closeModal();
+      state.activeTargetId = 'ferry-server';
+      closeTargetModal();
       fetchEgress();
     }
   });
+}
+
+async function quickMarkAsFerry(host) {
+  if (!host) return;
+  const res = await fetch('/api/targets/quick-ferry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ host }),
+  });
+  if (res.ok) {
+    state.activeTargetId = 'ferry-server';
+    await fetchEgress();
+  }
 }
 
 async function bootstrapData() {
@@ -341,10 +340,8 @@ async function bootstrapData() {
       if (data.capture) updateStatus(data.capture);
       if (data.system) updateSystem(data.system, false);
     }
-    if (histRes.ok) {
-      state.history = (await histRes.json()) || [];
-    }
-    await Promise.all([fetchEgress(), fetchFlow(), fetchAnomalies(), fetchPackets()]);
+    if (histRes.ok) state.history = (await histRes.json()) || [];
+    await Promise.all([fetchEgress(), fetchAnomalies(), fetchPackets()]);
   } catch (err) {
     console.error('Bootstrap failed:', err);
   }
@@ -353,7 +350,6 @@ async function bootstrapData() {
 function connectSSE() {
   if (eventSource) eventSource.close();
   eventSource = new EventSource('/api/stream');
-
   eventSource.addEventListener('open', () => updateConnBadge('live'));
   eventSource.addEventListener('status', (e) => updateStatus(JSON.parse(e.data)));
   eventSource.addEventListener('metrics', (e) => updateSystem(JSON.parse(e.data), true));
@@ -375,21 +371,15 @@ function connectSSE() {
     }
     if (added && state.tab === 'packets') renderPacketTable();
   });
-  eventSource.onerror = () => updateConnBadge('offline');
+  eventSource.onerror = () => { if (!state.shutdownDone) updateConnBadge('offline'); };
 }
 
 function updateConnBadge(mode) {
   const pill = $('connPill');
   pill.classList.remove('paused', 'offline');
-  if (mode === 'offline') {
-    pill.classList.add('offline');
-    pill.innerHTML = '<i class="dot"></i>OFFLINE';
-  } else if (state.status?.paused) {
-    pill.classList.add('paused');
-    pill.innerHTML = '<i class="dot"></i>PAUSED';
-  } else {
-    pill.innerHTML = '<i class="dot"></i>LIVE';
-  }
+  if (mode === 'offline') { pill.classList.add('offline'); pill.textContent = 'OFFLINE'; }
+  else if (state.status?.paused) { pill.classList.add('paused'); pill.textContent = 'PAUSED'; }
+  else { pill.textContent = 'LIVE'; }
 }
 
 function updateStatus(st) {
@@ -399,9 +389,9 @@ function updateStatus(st) {
 
   const badge = $('captureModeBadge');
   badge.textContent = st.modeLabel || st.mode;
-  badge.classList.remove('live-admin', 'limited');
-  if (st.mode === 'raw_socket' || st.mode === 'tshark') badge.classList.add('live-admin');
-  else if (st.mode === 'connections_only') badge.classList.add('limited');
+  badge.classList.remove('good', 'warn');
+  if (st.mode === 'raw_socket' || st.mode === 'tshark' || st.mode === 'tcp_estats') badge.classList.add('good');
+  else if (st.mode === 'connections_only') badge.classList.add('warn');
 
   $('btnPause').textContent = st.paused ? '恢复' : '暂停';
   updateConnBadge('live');
@@ -433,40 +423,27 @@ function updateStatus(st) {
 function updateSystem(snap, appendHistory) {
   state.system = snap;
   if (appendHistory) {
-    state.history.push({
-      t: snap.timestamp,
-      cpu: snap.cpuUsage,
-      gpu: snap.gpuUsage,
-      mem: snap.memPercent,
-      outBps: snap.netOutBps,
-      inBps: snap.netInBps,
-    });
+    state.history.push({ t: snap.timestamp, cpu: snap.cpuUsage, gpu: snap.gpuUsage, mem: snap.memPercent });
     if (state.history.length > 300) state.history.shift();
   }
 
-  $('hostInfo').textContent = `${snap.hostname} · ${snap.os}/${snap.arch}`;
   $('hwCpuVal').textContent = `${snap.cpuUsage.toFixed(0)}%`;
-  $('hwCpuBar').style.width = `${Math.min(100, snap.cpuUsage)}%`;
   $('hwGpuVal').textContent = `${snap.gpuUsage.toFixed(0)}%`;
-  $('hwGpuBar').style.width = `${Math.min(100, snap.gpuUsage)}%`;
   $('hwMemVal').textContent = `${snap.memPercent.toFixed(0)}%`;
-  $('hwMemSub').textContent = `${(snap.memUsedMb / 1024).toFixed(1)}/${(snap.memTotalMb / 1024).toFixed(0)}G`;
+  $('hwMemSub').textContent = `(${(snap.memUsedMb / 1024).toFixed(1)}/${(snap.memTotalMb / 1024).toFixed(0)}G)`;
 
   const thermParts = [];
   if (snap.cpuTempC != null) thermParts.push(`${snap.cpuTempC.toFixed(0)}°C`);
   if (snap.fanRpm != null) thermParts.push(`${snap.fanRpm} RPM`);
-  $('hwThermalVal').textContent = thermParts.length ? thermParts.join(' · ') : '未暴露';
-  $('hwTempItem').classList.toggle('hidden', thermParts.length === 0 && snap.os === 'darwin');
+  $('hwTempWrap').classList.toggle('hidden', thermParts.length === 0);
+  if (thermParts.length) $('hwThermalVal').textContent = thermParts.join(' · ');
 
-  $('hwNetOut').textContent = `↑ ${formatRate(snap.netOutBps)}`;
-  $('hwNetIn').textContent = `↓ ${formatRate(snap.netInBps)}`;
-  $('statConns').textContent = `活跃连接 ${snap.activeConns || 0}`;
+  $('statLiveRate').textContent = `↑ ${formatRate(snap.netOutBps)}`;
+  $('statLiveIn').textContent = `↓ ${formatRate(snap.netInBps)} · ${snap.activeConns || 0} 连接`;
 
   const procs = snap.processes || [];
   const topCpu = procs.reduce((best, p) => (!best || p.cpuPercent > best.cpuPercent ? p : best), null);
-  $('hwCulpritText').textContent = topCpu
-    ? `头号占用: ${topCpu.name} (CPU ${topCpu.cpuPercent.toFixed(1)}% · RAM ${(topCpu.memMb / 1024).toFixed(1)}G)`
-    : '头号占用: --';
+  $('hwCulpritText').textContent = topCpu ? `头号进程: ${topCpu.name} (${topCpu.cpuPercent.toFixed(0)}%)` : '头号进程: --';
   $('hwSpecsLine').textContent = `${snap.cpuName || 'CPU'} · ${snap.gpuName || 'GPU'}`;
 
   if (state.hwDrawerOpen) {
@@ -491,23 +468,19 @@ function renderHardwareProcs() {
     if (state.procSort === 'netOut') return b.netOutBps - a.netOutBps;
     return b.cpuPercent - a.cpuPercent;
   });
-
   const tbody = $('hwProcBody');
-  tbody.innerHTML = procs.slice(0, 15).map((p) => `
+  tbody.innerHTML = procs.slice(0, 12).map((p) => `
     <tr>
-      <td title="${escapeHtml(p.path || p.name)}"><strong>${escapeHtml(p.name)}</strong> <span class="muted-xs">${p.pid}</span></td>
+      <td title="${escapeHtml(p.path || p.name)}"><strong>${escapeHtml(p.name)}</strong> <span class="muted">${p.pid}</span></td>
       <td class="num">${p.cpuPercent.toFixed(1)}%</td>
       <td class="num">${p.gpuPercent.toFixed(1)}%</td>
-      <td class="num">${p.memMb >= 1024 ? (p.memMb / 1024).toFixed(1) + ' GB' : Math.round(p.memMb) + ' MB'}</td>
+      <td class="num">${p.memMb >= 1024 ? (p.memMb / 1024).toFixed(1) + 'G' : Math.round(p.memMb) + 'M'}</td>
       <td class="num accent-out">${p.netOutBps > 0 ? formatRate(p.netOutBps) : '-'}</td>
-      <td><button class="btn-clean btn-xs" data-hw-track="${escapeHtml(p.name)}" data-hw-pid="${p.pid}">抓包</button></td>
+      <td><button class="btn btn-xs" data-hw-track="${escapeHtml(p.name)}" data-hw-pid="${p.pid}">查包</button></td>
     </tr>
   `).join('');
-
   tbody.querySelectorAll('[data-hw-track]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      jumpToPacketsWithFilter({ process: btn.dataset.hwTrack, pid: Number(btn.dataset.hwPid) || 0, search: '' });
-    });
+    btn.addEventListener('click', () => jumpToPacketsWithFilter({ process: btn.dataset.hwTrack, pid: Number(btn.dataset.hwPid) || 0, search: '', direction: 'all' }));
   });
 }
 
@@ -516,180 +489,213 @@ async function fetchEgress() {
     const res = await fetch(`/api/egress?window=${state.egressWindow}`);
     if (!res.ok) return;
     state.egress = await res.json();
-    renderEgressView(state.egress);
+    renderOverview(state.egress);
   } catch (err) {
     console.error('Egress fetch failed:', err);
   }
 }
 
-function renderEgressView(eg) {
+function getActiveTargetStat() {
+  const list = state.egress?.targets || [];
+  return list.find((t) => t.target.id === state.activeTargetId) || list[0] || null;
+}
+
+function renderOverview(eg) {
   if (!eg) return;
-  $('statOutBytes').textContent = formatBytes(eg.totalOutBytes);
-  $('statOutPkts').textContent = `${(eg.totalOutPackets || 0).toLocaleString()} 包`;
-  $('statInBytes').textContent = formatBytes(eg.totalInBytes);
-  $('statInPkts').textContent = `${(eg.totalInPackets || 0).toLocaleString()} 包`;
-  $('statOutShare').textContent = `${(eg.outSharePct || 0).toFixed(1)}%`;
+  const realBytes = eg.realByteMode !== false;
 
-  // Watched Targets (Ferry Server + custom)
-  const grid = $('targetsGrid');
-  grid.innerHTML = (eg.targets || []).map((ts, idx) => {
-    const t = ts.target;
-    const ruleDesc = [
-      t.hosts?.length ? `目标: ${t.hosts.join(', ')}` : '',
-      t.ports?.length ? `端口: ${t.ports.join(', ')}` : '',
-      t.processes?.length ? `进程: ${t.processes.join(', ')}` : '',
-    ].filter(Boolean).join(' · ');
+  $('statOutBytes').textContent = realBytes ? formatBytes(eg.totalOutBytes) : `${(eg.totalOutPackets || 0)} 条连接`;
+  $('statOutSub').textContent = realBytes ? `${(eg.totalOutPackets || 0).toLocaleString()} 包 · 占比 ${(eg.outSharePct || 0).toFixed(0)}%` : '免管理员模式（无字节数）';
+  $('statInBytes').textContent = realBytes ? formatBytes(eg.totalInBytes) : '-';
+  $('statInSub').textContent = realBytes ? `${(eg.totalInPackets || 0).toLocaleString()} 包` : '提权后显示精确字节';
 
-    const mixCol = (items, emptyText) => {
-      if (!items || !items.length) return `<div class="muted-xs">${emptyText}</div>`;
-      return items.slice(0, 4).map((it) => `
-        <div class="mix-item">
-          <span title="${escapeHtml(it.label)}">${escapeHtml(it.label)}</span>
-          <span>${it.sharePct.toFixed(0)}%</span>
-        </div>
-      `).join('');
-    };
+  // Proxy badge in top status strip
+  const pInfo = eg.proxyChain?.proxy;
+  const pBadge = $('proxySummaryBadge');
+  const pDetails = [];
+  if (pInfo?.systemProxyEnabled && pInfo.systemProxyServer) pDetails.push(`系统代理 ${pInfo.systemProxyServer}`);
+  if (pInfo?.detectedProxies?.length) {
+    const topP = pInfo.detectedProxies[0];
+    const ports = topP.listenPorts?.length ? ':' + topP.listenPorts.join('/') : '';
+    pDetails.push(`本机代理 ${topP.processName}${ports}`);
+  }
+  if (pInfo?.pacUrl) pDetails.push(`PAC`);
+  if (pInfo?.envProxy) pDetails.push(pInfo.envProxy);
 
-    const riskBadge = ts.riskLevel === 'high'
-      ? '<span class="tag high">显眼特征</span>'
-      : ts.riskLevel === 'medium'
-      ? '<span class="tag medium">建议关注</span>'
-      : '<span class="tag low">常规</span>';
+  if (pDetails.length) {
+    pBadge.textContent = '已识别代理: ' + pDetails.slice(0, 2).join(' · ');
+    pBadge.classList.add('active');
+    $('proxyDetailLine').textContent = pDetails.join(' · ');
+  } else {
+    pBadge.textContent = '代理状态: 直连 / 未检测到系统代理';
+    pBadge.classList.remove('active');
+    $('proxyDetailLine').textContent = '';
+  }
 
-    const filterSeed = (ts.matchedHosts && ts.matchedHosts[0]) || (t.hosts && t.hosts[0]) || '';
+  // BLOCK 1: 3-step Proxy & Exit Chain
+  const ferryHosts = new Set((eg.targets?.find((t) => t.target.id === 'ferry-server')?.matchedHosts || []));
+  const fmtMetric = (it) => realBytes ? formatBytes(it.bytes) : `${it.packets} 连接`;
 
-    return `
-      <div class="target-card ${t.pinned ? 'pinned' : ''}">
-        <div class="target-head">
-          <div>
-            <div class="target-title">${escapeHtml(t.name)} ${riskBadge}</div>
-            <div class="target-rules">${escapeHtml(ruleDesc || '未设置规则')}</div>
+  const renderChainCol = (el, items, kind) => {
+    if (!items || !items.length) {
+      el.innerHTML = `<div class="muted" style="padding:12px 4px">等待捕获流量...</div>`;
+      return;
+    }
+    el.innerHTML = items.slice(0, 6).map((it) => {
+      const isFerry = kind === 'up' && ferryHosts.has(it.key);
+      return `
+        <div class="chain-item ${isFerry ? 'ferry-hit' : ''}" data-chain-kind="${kind}" data-chain-key="${escapeHtml(it.key)}" data-chain-label="${escapeHtml(it.label)}">
+          <div class="chain-left">
+            <div class="chain-name" title="${escapeHtml(it.label)}">${isFerry ? '★ ' : ''}${escapeHtml(it.label)}</div>
+            <div class="chain-sub">${escapeHtml(it.subLabel || '')}</div>
           </div>
-          <button class="btn-clean btn-xs" data-edit-target="${idx}">编辑地址</button>
-        </div>
-
-        <div class="target-kpis">
-          <div>
-            <div class="tk-label">发往该目标 (外发)</div>
-            <div class="tk-val accent-out">${formatBytes(ts.outBytes)}</div>
-          </div>
-          <div>
-            <div class="tk-label">接收返回 (下行)</div>
-            <div class="tk-val accent-in">${formatBytes(ts.inBytes)}</div>
-          </div>
-          <div>
-            <div class="tk-label">外发占比</div>
-            <div class="tk-val">${ts.outSharePct.toFixed(0)}%</div>
-          </div>
-          <div>
-            <div class="tk-label">实时速率 / 均包</div>
-            <div class="tk-val">${ts.outBps > 0 ? formatRate(ts.outBps) : (ts.avgPacketSize ? ts.avgPacketSize + ' B' : '-')}</div>
+          <div class="chain-right">
+            <span class="chain-val">${fmtMetric(it)}</span>
+            ${kind === 'up' && !isFerry ? `<button class="btn btn-xs" data-mark-ferry="${escapeHtml(it.key)}" title="将此地址归入 Ferry Server 统计">设为 Ferry</button>` : ''}
           </div>
         </div>
+      `;
+    }).join('');
 
-        <div class="target-mix">
-          <div><div class="mix-title">协议构成</div>${mixCol(ts.protocols, '暂无流量')}</div>
-          <div><div class="mix-title">出口端口</div>${mixCol(ts.ports, '-')}</div>
-          <div><div class="mix-title">来源进程</div>${mixCol(ts.processes, '-')}</div>
-        </div>
+    el.querySelectorAll('[data-mark-ferry]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        quickMarkAsFerry(btn.dataset.markFerry);
+      });
+    });
+    el.querySelectorAll('.chain-item').forEach((row) => {
+      row.addEventListener('click', () => {
+        const k = row.dataset.chainKind;
+        if (k === 'app') jumpToPacketsWithFilter({ process: row.dataset.chainKey, pid: 0, search: '', direction: 'all' });
+        else if (k === 'up') jumpToPacketsWithFilter({ search: row.dataset.chainKey, process: '', pid: 0, direction: 'all' });
+        else jumpToPacketsWithFilter({ search: '', process: '', pid: 0, direction: 'out' });
+      });
+    });
+  };
 
-        ${ts.riskNotes?.length ? `<div class="target-risk-note ${ts.riskLevel}">${escapeHtml(ts.riskNotes.join(' · '))}</div>` : ''}
+  renderChainCol($('chainLocalApps'), eg.proxyChain?.localApps, 'app');
+  renderChainCol($('chainProxyHops'), eg.proxyChain?.proxyHops, 'hop');
+  renderChainCol($('chainUpstreams'), eg.proxyChain?.upstreams, 'up');
 
-        <div class="target-foot">
-          <span class="muted-xs">${ts.matchedHosts?.length ? '命中: ' + escapeHtml(ts.matchedHosts.slice(0, 2).join(', ')) : '点击右上角「编辑地址」填入真实 IP/域名'}</span>
-          <button class="btn-clean btn-xs" data-inspect-target="${escapeHtml(filterSeed)}" ${!filterSeed ? 'disabled' : ''}>查看抓包 →</button>
+  // BLOCK 2: Ferry Server & Custom Target Focused Card
+  const targets = eg.targets || [];
+  $('targetSwitcher').innerHTML = targets.map((ts) => `
+    <button class="seg ${ts.target.id === state.activeTargetId ? 'active' : ''}" data-tid="${escapeHtml(ts.target.id)}">
+      ${ts.target.id === 'ferry-server' ? '★ ' : ''}${escapeHtml(ts.target.name)}
+    </button>
+  `).join('');
+  $('targetSwitcher').querySelectorAll('[data-tid]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTargetId = btn.dataset.tid;
+      renderOverview(state.egress);
+    });
+  });
+
+  const activeTs = getActiveTargetStat();
+  const ferryBody = $('ferryBody');
+  if (!activeTs) {
+    ferryBody.innerHTML = `<div class="muted">暂无追踪目标</div>`;
+  } else if (activeTs.outPackets === 0 && activeTs.inPackets === 0) {
+    const rulesText = (activeTs.target.hosts || []).join(', ') || '未设置';
+    ferryBody.innerHTML = `
+      <div class="ferry-empty">
+        <div>
+          <strong>暂未匹配到「${escapeHtml(activeTs.target.name)}」流量</strong>（当前匹配规则：<code style="font-family:var(--mono)">${escapeHtml(rulesText)}</code>）
+          <div class="muted" style="margin-top:4px">如果你的代理是直接按 IP 连向 Ferry Server，请直接在上方的「③ 外部目标」里找到对应服务器点「设为 Ferry」，或点右上角「编辑地址」填入 IP / 网段。</div>
         </div>
       </div>
     `;
-  }).join('');
+  } else {
+    const renderMini = (items) => {
+      if (!items?.length) return `<div class="muted">暂无</div>`;
+      return items.slice(0, 4).map((x) => `
+        <div class="fd-item">
+          <span title="${escapeHtml(x.label)}">${escapeHtml(x.label)}</span>
+          <span class="muted">${realBytes ? formatBytes(x.bytes) : x.packets + '条'} (${x.sharePct.toFixed(0)}%)</span>
+        </div>
+      `).join('');
+    };
+    ferryBody.innerHTML = `
+      <div class="ferry-kpis">
+        <div class="fk-box">
+          <div class="fk-k">发往 ${escapeHtml(activeTs.target.name)} (外发)</div>
+          <div class="fk-v accent-out">${realBytes ? formatBytes(activeTs.outBytes) : activeTs.outPackets + ' 连接'}</div>
+        </div>
+        <div class="fk-box">
+          <div class="fk-k">返回接收 (下行)</div>
+          <div class="fk-v accent-in">${realBytes ? formatBytes(activeTs.inBytes) : '-'}</div>
+        </div>
+        <div class="fk-box">
+          <div class="fk-k">外发占比 / 均包</div>
+          <div class="fk-v">${realBytes ? activeTs.outSharePct.toFixed(0) + '% · ' + (activeTs.avgPacketSize || 0) + 'B' : '-'}</div>
+        </div>
+        <div class="fk-box">
+          <div class="fk-k">当前外发速率</div>
+          <div class="fk-v">${activeTs.outBps > 0 ? formatRate(activeTs.outBps) : '空闲'}</div>
+        </div>
+      </div>
+      <div class="ferry-details">
+        <div class="fd-col"><div class="fd-title">流量类型（协议构成）</div>${renderMini(activeTs.protocols)}</div>
+        <div class="fd-col"><div class="fd-title">目标端口</div>${renderMini(activeTs.ports)}</div>
+        <div class="fd-col"><div class="fd-title">涉及进程</div>${renderMini(activeTs.processes)}</div>
+      </div>
+      ${activeTs.riskNotes?.length ? `<div class="ferry-note ${activeTs.riskLevel}">审计提示：${escapeHtml(activeTs.riskNotes.join(' · '))}</div>` : ''}
+    `;
+  }
 
-  grid.querySelectorAll('[data-edit-target]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = eg.targets[Number(btn.dataset.editTarget)].target;
-      window.__openTargetModal(target);
-    });
-  });
-  grid.querySelectorAll('[data-inspect-target]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const term = btn.dataset.inspectTarget;
-      if (term) jumpToPacketsWithFilter({ search: term, process: '', pid: 0 });
-    });
-  });
-
-  // 3-column Breakdown Lists
-  renderBreakdown($('bdInterface'), eg.byInterface, 'out', (it) => {
-    jumpToPacketsWithFilter({ search: it.subLabel || it.label, process: '', pid: 0 });
-  });
-  renderBreakdown($('bdPort'), eg.byPort, '', (it) => {
-    jumpToPacketsWithFilter({ search: it.key, process: '', pid: 0 });
-  });
-  renderBreakdown($('bdProtocol'), eg.byProtocol, 'in', (it) => {
-    jumpToPacketsWithFilter({ protocol: it.key, search: '', process: '', pid: 0 });
-  });
-
-  // Top Outbound Processes
-  const pBody = $('topProcBody');
-  pBody.innerHTML = (eg.byProcess || []).map((p) => `
-    <tr data-p-click="${escapeHtml(p.label)}">
-      <td><strong>${escapeHtml(p.label)}</strong> <span class="muted-xs">${escapeHtml(p.subLabel || '')}</span></td>
-      <td class="num">${p.packets.toLocaleString()}</td>
-      <td class="num accent-out">${formatBytes(p.bytes)}</td>
-      <td class="num">${p.sharePct.toFixed(1)}%</td>
-    </tr>
-  `).join('') || `<tr><td colspan="4" class="muted-xs" style="text-align:center;padding:18px">暂无数据</td></tr>`;
-  pBody.querySelectorAll('[data-p-click]').forEach((tr) => {
-    tr.addEventListener('click', () => jumpToPacketsWithFilter({ process: tr.dataset.pClick, pid: 0, search: '' }));
-  });
-
-  // Top Outbound Destinations
-  const dBody = $('topDestBody');
-  dBody.innerHTML = (eg.byDestination || []).map((d) => `
-    <tr data-d-click="${escapeHtml(d.label)}">
-      <td class="dest-cell" title="${escapeHtml(d.label)}"><strong>${escapeHtml(d.label)}</strong></td>
-      <td style="font-family:var(--mono);color:var(--text-dim)">${escapeHtml(d.subLabel || '-')}</td>
-      <td class="num accent-out">${formatBytes(d.bytes)}</td>
-      <td class="num">${d.sharePct.toFixed(1)}%</td>
-    </tr>
-  `).join('') || `<tr><td colspan="4" class="muted-xs" style="text-align:center;padding:18px">暂无数据</td></tr>`;
-  dBody.querySelectorAll('[data-d-click]').forEach((tr) => {
-    tr.addEventListener('click', () => jumpToPacketsWithFilter({ search: tr.dataset.dClick, process: '', pid: 0 }));
-  });
+  // BLOCK 3: Tabbed Breakdown Table
+  renderBreakdownTable();
 }
 
-function renderBreakdown(container, items, barClass, onClick) {
-  if (!items || !items.length) {
-    container.innerHTML = `<div class="muted-xs" style="padding:12px 0">等待捕获出口数据包...</div>`;
+function renderBreakdownTable() {
+  const eg = state.egress;
+  if (!eg) return;
+  const realBytes = eg.realByteMode !== false;
+  $('bdVolHeader').textContent = realBytes ? '外发流量' : '连接记录数';
+
+  let list = [];
+  if (state.bdTab === 'dest') list = eg.byDestination || [];
+  else if (state.bdTab === 'port') list = eg.byPort || [];
+  else if (state.bdTab === 'proc') list = eg.byProcess || [];
+  else if (state.bdTab === 'iface') list = eg.byInterface || [];
+  else list = eg.byProtocol || [];
+
+  const tbody = $('breakdownBody');
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:22px;color:var(--text-dim)">等待流量数据...</td></tr>`;
     return;
   }
-  container.innerHTML = items.slice(0, 7).map((it, idx) => `
-    <div class="bd-row" data-bd-idx="${idx}">
-      <div class="bd-top">
-        <div class="bd-name" title="${escapeHtml(it.label)}">
-          ${escapeHtml(it.label)}
-          ${it.subLabel ? `<span class="bd-sub">${escapeHtml(it.subLabel)}</span>` : ''}
-        </div>
-        <div class="bd-val">${formatBytes(it.bytes)} · ${it.sharePct.toFixed(1)}%</div>
-      </div>
-      <div class="bd-track"><div class="bd-fill ${barClass}" style="width:${Math.max(2, it.sharePct)}%"></div></div>
-    </div>
+
+  tbody.innerHTML = list.map((it) => `
+    <tr>
+      <td><strong>${escapeHtml(it.label)}</strong></td>
+      <td class="muted" style="font-family:var(--mono)">${escapeHtml(it.subLabel || '-')}</td>
+      <td class="num accent-out">${realBytes ? formatBytes(it.bytes) : it.packets + ' 条'}</td>
+      <td class="num">
+        <span class="pct-bar">
+          <span>${it.sharePct.toFixed(1)}%</span>
+          <span class="pct-track"><i style="width:${Math.max(2, it.sharePct)}%"></i></span>
+        </span>
+      </td>
+      <td class="num">
+        ${state.bdTab === 'dest' ? `<button class="btn btn-xs" data-bd-ferry="${escapeHtml(it.key)}">★ 设为 Ferry</button> ` : ''}
+        <button class="btn btn-xs" data-bd-go="${escapeHtml(it.key)}" data-bd-type="${state.bdTab}">查包</button>
+      </td>
+    </tr>
   `).join('');
 
-  container.querySelectorAll('[data-bd-idx]').forEach((row) => {
-    row.addEventListener('click', () => onClick(items[Number(row.dataset.bdIdx)]));
+  tbody.querySelectorAll('[data-bd-ferry]').forEach((btn) => {
+    btn.addEventListener('click', () => quickMarkAsFerry(btn.dataset.bdFerry));
   });
-}
-
-async function fetchFlow() {
-  try {
-    const res = await fetch(`/api/flow?direction=${encodeURIComponent(state.flowDirection)}&window=${state.egressWindow}`);
-    if (!res.ok) return;
-    state.flow = await res.json();
-    if (state.tab === 'egress' && sankeyMain) {
-      sankeyMain.setData(state.flow);
-    }
-  } catch (err) {
-    console.error('Flow fetch failed:', err);
-  }
+  tbody.querySelectorAll('[data-bd-go]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.bdGo;
+      const t = btn.dataset.bdType;
+      if (t === 'proc') jumpToPacketsWithFilter({ process: k, pid: 0, search: '', direction: 'all' });
+      else if (t === 'proto') jumpToPacketsWithFilter({ protocol: k, search: '', process: '', pid: 0, direction: 'out' });
+      else jumpToPacketsWithFilter({ search: k, process: '', pid: 0, direction: 'out' });
+    });
+  });
 }
 
 async function fetchAnomalies() {
@@ -711,59 +717,40 @@ function renderAnomalies(rep) {
   badge.classList.toggle('hidden', sigCount === 0);
   badge.classList.toggle('warn', rep.highCount > 0);
 
-  // Sync top summary KPI on Egress tab
   const scoreEl = $('statRiskScore');
-  scoreEl.textContent = `${rep.visibilityRiskScore} / 100`;
-  scoreEl.className = 'stat-num ' + (rep.riskLevel === 'high' ? 'accent-danger' : rep.riskLevel === 'medium' ? 'accent-out' : 'accent-in');
-  $('statRiskLabel').textContent = rep.riskLevel === 'high'
-    ? `高显眼特征 (${rep.highCount} 高 / ${rep.mediumCount} 中)`
-    : rep.riskLevel === 'medium'
-    ? `中度特征 (${sigCount} 项待核查)`
-    : '常规办公特征 · 正常';
+  if (rep.riskLevel === 'high') { scoreEl.textContent = `${rep.visibilityRiskScore} 分 (高)`; scoreEl.className = 'kpi-v accent-danger'; }
+  else if (rep.riskLevel === 'medium') { scoreEl.textContent = `${rep.visibilityRiskScore} 分 (中)`; scoreEl.className = 'kpi-v accent-out'; }
+  else { scoreEl.textContent = `${rep.visibilityRiskScore} 分 (常规)`; scoreEl.className = 'kpi-v accent-in'; }
+  $('statRiskLabel').textContent = sigCount ? `${sigCount} 项特征 · 点击查看 →` : '未见异常特征';
 
-  // Audit tab hero
   $('auditScoreNum').textContent = String(rep.visibilityRiskScore);
-  const ring = $('auditHero').querySelector('.audit-score-ring');
-  ring.className = `audit-score-ring ${rep.riskLevel}`;
+  $('auditRing').className = `audit-score-ring ${rep.riskLevel}`;
   $('auditVerdictTitle').textContent = rep.riskLevel === 'high'
-    ? '检测到高显眼度异常流量特征（易触发边界/NDR 关注）'
+    ? '存在高显眼度流量特征（易引起 NDR/DLP 关注）'
     : rep.riskLevel === 'medium'
     ? '存在中度特征信号（建议核查对应进程与端口）'
-    : '整体出口流量特征平稳常规';
+    : '整体流量特征平稳常规';
   $('auditVerdictDesc').textContent = rep.summary;
-  $('auditMetaRow').innerHTML = `
-    <span>已审计通信流: ${rep.checkedFlows} 条</span>
-    <span>已检查 DNS: ${rep.checkedDns} 次</span>
-    <span>高显眼: ${rep.highCount}</span>
-    <span>中度关注: ${rep.mediumCount}</span>
-    <span>低提示: ${rep.lowCount}</span>
-  `;
+  $('auditMetaRow').innerHTML = `<span>已审计流: ${rep.checkedFlows}</span><span>高显眼: ${rep.highCount}</span><span>中关注: ${rep.mediumCount}</span>`;
 
   const tbody = $('auditSignalsBody');
   if (!sigCount) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:28px;color:var(--text-muted)">当前时间窗口内未检测到显著异常流量特征</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted)">当前窗口未检测到异常特征</td></tr>`;
     return;
   }
-
-  tbody.innerHTML = rep.signals.map((s) => {
-    const sevText = s.severity === 'high' ? '高显眼' : s.severity === 'medium' ? '中关注' : '提示';
-    return `
-      <tr>
-        <td><span class="tag ${s.severity}">${sevText}</span></td>
-        <td><strong>${escapeHtml(s.ruleLabel)}</strong></td>
-        <td>${escapeHtml(s.processName)} <span class="muted-xs">${s.pid || ''}</span></td>
-        <td style="font-family:var(--mono)">${escapeHtml(s.target)}</td>
-        <td class="wrap-cell" style="font-family:var(--mono);font-size:11.5px">${escapeHtml(s.evidence)}</td>
-        <td class="wrap-cell" style="color:var(--text-muted)">${escapeHtml(s.explanation)}</td>
-        <td><button class="btn-clean btn-xs" data-audit-filter="${escapeHtml(s.filterTerm)}">核查抓包 →</button></td>
-      </tr>
-    `;
-  }).join('');
-
-  tbody.querySelectorAll('[data-audit-filter]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      jumpToPacketsWithFilter({ search: btn.dataset.auditFilter, process: '', pid: 0 });
-    });
+  tbody.innerHTML = rep.signals.map((s) => `
+    <tr>
+      <td><span class="tag ${s.severity}">${s.severity === 'high' ? '高显眼' : s.severity === 'medium' ? '中关注' : '提示'}</span></td>
+      <td><strong>${escapeHtml(s.ruleLabel)}</strong></td>
+      <td>${escapeHtml(s.processName)}</td>
+      <td style="font-family:var(--mono)">${escapeHtml(s.target)}</td>
+      <td class="wrap-cell" style="font-family:var(--mono);font-size:11.5px">${escapeHtml(s.evidence)}</td>
+      <td class="wrap-cell muted">${escapeHtml(s.explanation)}</td>
+      <td><button class="btn btn-xs" data-af="${escapeHtml(s.filterTerm)}">核查 →</button></td>
+    </tr>
+  `).join('');
+  tbody.querySelectorAll('[data-af]').forEach((btn) => {
+    btn.addEventListener('click', () => jumpToPacketsWithFilter({ search: btn.dataset.af, process: '', pid: 0, direction: 'all' }));
   });
 }
 
@@ -774,7 +761,6 @@ async function fetchPackets() {
   if (state.filters.search) qs.set('search', state.filters.search);
   if (state.filters.process) qs.set('process', state.filters.process);
   if (state.filters.pid) qs.set('pid', String(state.filters.pid));
-  if (state.filters.minSize) qs.set('minSize', String(state.filters.minSize));
   qs.set('limit', '250');
 
   try {
@@ -789,13 +775,16 @@ async function fetchPackets() {
 
 function matchesClientFilter(p) {
   const f = state.filters;
-  if (f.direction && f.direction !== 'all' && p.direction !== f.direction) return false;
+  if (f.direction === 'proxy') {
+    if (!p.isProxyLocal) return false;
+  } else if (f.direction && f.direction !== 'all') {
+    if (p.isProxyLocal || p.direction !== f.direction) return false;
+  }
   if (f.protocol && p.protocol.toUpperCase() !== f.protocol.toUpperCase() && p.transport.toUpperCase() !== f.protocol.toUpperCase()) return false;
   if (f.pid > 0 && p.pid !== f.pid) return false;
   if (f.process && !(p.processName || '').toLowerCase().includes(f.process.toLowerCase())) return false;
-  if (f.minSize > 0 && p.size < f.minSize) return false;
   if (f.search) {
-    const hay = `${p.processName} ${p.pid} ${p.interfaceName || ''} ${p.domain || ''} ${p.srcIp} ${p.dstIp} ${p.srcPort} ${p.dstPort} ${p.protocol} ${p.geo?.country || ''} ${p.geo?.org || ''} ${p.summary || ''} ${p.payloadPreview || ''}`.toLowerCase();
+    const hay = `${p.processName} ${p.pid} ${p.interfaceName || ''} ${p.domain || ''} ${p.srcIp} ${p.dstIp} ${p.srcPort} ${p.dstPort} ${p.protocol} ${p.summary || ''} ${p.payloadPreview || ''}`.toLowerCase();
     if (!hay.includes(f.search.toLowerCase())) return false;
   }
   return true;
@@ -805,26 +794,30 @@ function renderPacketTable() {
   const tbody = $('pktTableBody');
   $('pktShownCount').textContent = String(state.packets.length);
   if (!state.packets.length) {
-    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:28px;color:var(--text-dim)">当前条件下暂无数据包</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:26px;color:var(--text-dim)">当前条件下暂无记录</td></tr>`;
     return;
   }
-
   tbody.innerHTML = state.packets.map((p) => {
     const selected = p.id === state.selectedPacketId ? 'selected' : '';
     const destPrimary = p.domain || p.remoteIp;
-    const destSub = p.domain ? `${p.remoteIp}:${p.remotePort}` : `:${p.remotePort}`;
+    const destSub = p.domain && p.domain !== p.remoteIp ? `${p.remoteIp}:${p.remotePort}` : `:${p.remotePort}`;
+    const dirBadge = p.isProxyLocal
+      ? '<span class="tag proxy">本地代理</span>'
+      : p.direction === 'out'
+      ? '<span class="tag out">OUT ↑</span>'
+      : '<span class="tag in">IN ↓</span>';
+    const sizeText = p.sizeEstimated ? '<span class="muted">仅连接</span>' : formatBytes(p.size);
+
     return `
       <tr class="${selected}" data-pkt-id="${p.id}">
-        <td class="num muted-xs">${p.id}</td>
         <td style="font-family:var(--mono);color:var(--text-muted)">${formatTime(p.timestamp)}</td>
-        <td><span class="tag ${p.direction}">${p.direction === 'out' ? 'OUT ↑' : 'IN ↓'}</span></td>
-        <td style="font-family:var(--mono);font-size:11px;color:var(--text-muted)">${escapeHtml(p.interfaceName || '-')}</td>
-        <td><strong>${escapeHtml(p.processName)}</strong> <span class="muted-xs">${p.pid || ''}</span></td>
+        <td>${dirBadge}</td>
+        <td><strong>${escapeHtml(p.processName)}</strong> <span class="muted">${p.pid || ''}</span></td>
         <td><span class="tag accent">${escapeHtml(p.protocol)}</span></td>
         <td class="dest-cell" title="${escapeHtml(destPrimary)} (${escapeHtml(destSub)})">
-          <strong>${escapeHtml(destPrimary)}</strong> <span class="muted-xs">${escapeHtml(destSub)}</span>
+          <strong>${escapeHtml(destPrimary)}</strong> <span class="muted">${escapeHtml(destSub)}</span>
         </td>
-        <td class="num">${formatBytes(p.size)}</td>
+        <td class="num">${sizeText}</td>
         <td class="summary-cell" title="${escapeHtml(p.summary)}">${escapeHtml(p.summary)}</td>
       </tr>
     `;
@@ -839,18 +832,18 @@ function renderPacketTable() {
 async function selectPacket(id) {
   state.selectedPacketId = id;
   renderPacketTable();
-  $('inspTitle').textContent = `数据包 #${id}`;
-  $('inspectorBody').innerHTML = `<div class="empty-state"><div class="muted-xs">加载包体中...</div></div>`;
+  $('inspTitle').textContent = `记录 #${id}`;
+  $('inspectorBody').innerHTML = `<div class="empty-state"><div class="muted">加载中...</div></div>`;
   try {
     const res = await fetch(`/api/packets/${id}`);
     if (!res.ok) {
-      $('inspectorBody').innerHTML = `<div class="empty-state"><div>该数据包已从缓冲区淘汰</div></div>`;
+      $('inspectorBody').innerHTML = `<div class="empty-state"><div>该记录已从缓冲区淘汰</div></div>`;
       return;
     }
     const detail = await res.json();
     renderPacketInspector($('inspectorBody'), detail, {
-      onFilterProcess: (proc, pid) => jumpToPacketsWithFilter({ process: proc, pid: pid || 0 }),
-      onFilterDomain: (dom) => jumpToPacketsWithFilter({ search: dom }),
+      onFilterProcess: (proc, pid) => jumpToPacketsWithFilter({ process: proc, pid: pid || 0, direction: 'all' }),
+      onFilterDomain: (dom) => jumpToPacketsWithFilter({ search: dom, direction: 'all' }),
     });
   } catch (err) {
     $('inspectorBody').innerHTML = `<div class="empty-state"><div>加载失败: ${escapeHtml(err.message)}</div></div>`;
@@ -866,13 +859,12 @@ function jumpToPacketsWithFilter(patch) {
 
 function syncPacketFilterUI() {
   $('pktDirChips').querySelectorAll('.seg').forEach((c) => c.classList.toggle('active', c.dataset.dir === state.filters.direction));
-  $('pktProtoChips').querySelectorAll('.seg').forEach((c) => c.classList.toggle('active', c.dataset.proto === state.filters.protocol));
-  $('pktMinSize').value = String(state.filters.minSize || 0);
+  $('pktProtoSelect').value = state.filters.protocol || '';
   $('pktSearch').value = state.filters.search || '';
 
   const tags = [];
   if (state.filters.process) {
-    tags.push({ label: `进程: ${state.filters.process}${state.filters.pid ? ' (PID ' + state.filters.pid + ')' : ''}`, clear: () => { state.filters.process = ''; state.filters.pid = 0; } });
+    tags.push({ label: `进程: ${state.filters.process}`, clear: () => { state.filters.process = ''; state.filters.pid = 0; } });
   }
   if (state.filters.search) {
     tags.push({ label: `关键字: ${state.filters.search}`, clear: () => { state.filters.search = ''; } });

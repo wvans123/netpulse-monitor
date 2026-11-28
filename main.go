@@ -44,11 +44,6 @@ func main() {
 	col := metrics.NewCollector(*demo)
 	col.SetNetworkProvider(eng.GetNetworkSummary)
 
-	eng.Start(*captureMode, *iface)
-	col.Start()
-
-	srv := server.New(col, eng, webSub)
-
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -66,6 +61,26 @@ func main() {
 		}
 	}
 
+	eng.SetSelfPort(uint16(*port))
+	eng.Start(*captureMode, *iface)
+	col.Start()
+
+	var httpServer *http.Server
+	doShutdown := func() {
+		fmt.Println("\n正在安全退出 NetPulse...")
+		eng.Stop()
+		col.Stop()
+		if httpServer != nil {
+			_ = httpServer.Close()
+		}
+	}
+
+	srv := server.New(col, eng, webSub, doShutdown)
+	httpServer = &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
 	url := fmt.Sprintf("http://%s", addr)
 	status := eng.GetStatus()
 
@@ -79,7 +94,7 @@ func main() {
 	if status.Hint != "" {
 		fmt.Printf("  提示信息:  %s\n", status.Hint)
 	}
-	fmt.Println("  按 Ctrl+C 停止服务")
+	fmt.Println("  可在网页右上角点击「退出」或在此按 Ctrl+C 停止服务")
 	fmt.Println("============================================================")
 
 	if !*noBrowser {
@@ -89,20 +104,12 @@ func main() {
 		}()
 	}
 
-	httpServer := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
 	// Graceful shutdown on Ctrl+C
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
-		fmt.Println("\n正在关闭 NetPulse...")
-		eng.Stop()
-		col.Stop()
-		_ = httpServer.Close()
+		doShutdown()
 	}()
 
 	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {

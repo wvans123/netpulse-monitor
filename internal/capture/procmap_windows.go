@@ -80,6 +80,7 @@ type windowsProcMapper struct {
 	byTuple     map[string]cachedOwner
 	byLocalPort map[string]cachedOwner
 	activeConns []model.SocketOwner
+	listeners   []model.SocketOwner
 
 	procMu      sync.RWMutex
 	procMap     map[int32]procMeta
@@ -159,30 +160,43 @@ func (m *windowsProcMapper) ActiveConnections() []model.SocketOwner {
 	return out
 }
 
+func (m *windowsProcMapper) SnapshotListenersAndActive() (listeners []model.SocketOwner, active []model.SocketOwner) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	listeners = make([]model.SocketOwner, len(m.listeners))
+	copy(listeners, m.listeners)
+	active = make([]model.SocketOwner, len(m.activeConns))
+	copy(active, m.activeConns)
+	return listeners, active
+}
+
+func (m *windowsProcMapper) ProcessMeta(pid uint32) (string, string) {
+	if pid == 0 {
+		return "System Idle", ""
+	}
+	if pid == 4 {
+		return "System (Kernel)", `C:\Windows\System32\ntoskrnl.exe`
+	}
+	m.procMu.RLock()
+	meta, ok := m.procMap[int32(pid)]
+	m.procMu.RUnlock()
+	if ok && meta.name != "" {
+		return meta.name, meta.path
+	}
+	return fmt.Sprintf("PID-%d", pid), ""
+}
+
 func (m *windowsProcMapper) RefreshSockets() {
 	now := time.Now()
 	var conns []model.SocketOwner
+	var listens []model.SocketOwner
 
 	tcp4 := queryTCPv4Table()
 	udp4 := queryUDPv4Table()
 	tcp6 := queryTCPv6Table()
 	udp6 := queryUDPv6Table()
 
-	enrich := func(pid uint32) (string, string) {
-		if pid == 0 {
-			return "System Idle", ""
-		}
-		if pid == 4 {
-			return "System (Kernel)", `C:\Windows\System32\ntoskrnl.exe`
-		}
-		m.procMu.RLock()
-		meta, ok := m.procMap[int32(pid)]
-		m.procMu.RUnlock()
-		if ok && meta.name != "" {
-			return meta.name, meta.path
-		}
-		return fmt.Sprintf("PID-%d", pid), ""
-	}
+	enrich := m.ProcessMeta
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -204,7 +218,9 @@ func (m *windowsProcMapper) RefreshSockets() {
 		pk := fmt.Sprintf("TCP|%d", owner.LocalPort)
 		m.byTuple[tk] = cachedOwner{owner: owner, seen: now}
 		m.byLocalPort[pk] = cachedOwner{owner: owner, seen: now}
-		if r.State == 5 || r.State == 3 || r.State == 4 { // ESTABLISHED, SYN_SENT, SYN_RCVD
+		if r.State == 2 { // LISTEN
+			listens = append(listens, owner)
+		} else if r.State == 5 || r.State == 3 || r.State == 4 { // ESTABLISHED, SYN_SENT, SYN_RCVD
 			conns = append(conns, owner)
 		}
 	}
@@ -241,7 +257,9 @@ func (m *windowsProcMapper) RefreshSockets() {
 		pk := fmt.Sprintf("TCP|%d", owner.LocalPort)
 		m.byTuple[tk] = cachedOwner{owner: owner, seen: now}
 		m.byLocalPort[pk] = cachedOwner{owner: owner, seen: now}
-		if r.State == 5 || r.State == 3 || r.State == 4 {
+		if r.State == 2 {
+			listens = append(listens, owner)
+		} else if r.State == 5 || r.State == 3 || r.State == 4 {
 			conns = append(conns, owner)
 		}
 	}
@@ -274,6 +292,7 @@ func (m *windowsProcMapper) RefreshSockets() {
 		}
 	}
 	m.activeConns = conns
+	m.listeners = listens
 	m.lastSockRef = now
 }
 

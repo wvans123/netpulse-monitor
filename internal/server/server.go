@@ -16,18 +16,20 @@ import (
 )
 
 type Server struct {
-	collector *metrics.Collector
-	engine    *capture.Engine
-	webFS     fs.FS
-	mux       *http.ServeMux
+	collector  *metrics.Collector
+	engine     *capture.Engine
+	webFS      fs.FS
+	mux        *http.ServeMux
+	shutdownFn func()
 }
 
-func New(collector *metrics.Collector, engine *capture.Engine, webFS fs.FS) *Server {
+func New(collector *metrics.Collector, engine *capture.Engine, webFS fs.FS, shutdownFn func()) *Server {
 	s := &Server{
-		collector: collector,
-		engine:    engine,
-		webFS:     webFS,
-		mux:       http.NewServeMux(),
+		collector:  collector,
+		engine:     engine,
+		webFS:      webFS,
+		mux:        http.NewServeMux(),
+		shutdownFn: shutdownFn,
 	}
 	s.routes()
 	return s
@@ -44,7 +46,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/egress", s.handleEgress)
 	s.mux.HandleFunc("/api/anomalies", s.handleAnomalies)
 	s.mux.HandleFunc("/api/targets", s.handleTargets)
+	s.mux.HandleFunc("/api/targets/quick-ferry", s.handleQuickFerry)
 	s.mux.HandleFunc("/api/targets/", s.handleTargetByID)
+	s.mux.HandleFunc("/api/shutdown", s.handleShutdown)
 	s.mux.HandleFunc("/api/packets", s.handlePackets)
 	s.mux.HandleFunc("/api/packets/", s.handlePacketDetail)
 	s.mux.HandleFunc("/api/stream", s.handleSSE)
@@ -127,6 +131,38 @@ func (s *Server) handleTargetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handleQuickFerry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, s.engine.QuickMarkFerryHost(req.Host))
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "message": "shutting down"})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	if s.shutdownFn != nil {
+		go func() {
+			time.Sleep(180 * time.Millisecond)
+			s.shutdownFn()
+		}()
+	}
 }
 
 func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {

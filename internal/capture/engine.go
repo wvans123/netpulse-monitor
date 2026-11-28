@@ -36,28 +36,31 @@ type FilterQuery struct {
 }
 
 type flowSample struct {
-	ts          int64
-	direction   string
-	ifaceName   string
-	localIP     string
-	remoteIP    string
-	remotePort  uint16
-	domain      string
-	pid         int32
-	processName string
-	destKey     string
-	destSub     string
-	regionKey   string
-	regionSub   string
-	regionCat   string
-	protocol    string
-	bytes       uint64
+	ts           int64
+	direction    string
+	isProxyLocal bool
+	sizeEst      bool
+	ifaceName    string
+	localIP      string
+	remoteIP     string
+	remotePort   uint16
+	domain       string
+	pid          int32
+	processName  string
+	destKey      string
+	destSub      string
+	regionKey    string
+	regionSub    string
+	regionCat    string
+	protocol     string
+	bytes        uint64
 }
 
 type Engine struct {
 	geoResolver *geo.Resolver
 	demoMode    bool
 	selfPID     int32
+	selfPort    atomic.Uint32
 
 	mu            sync.RWMutex
 	packets       []model.PacketEvent
@@ -84,12 +87,20 @@ type Engine struct {
 	localIPs       map[string]bool
 	localIPToIface map[string]string
 
-	// Sliding window flow samples (for last 120s + per-second rate calculation)
+	// Sliding window flow samples + unbounded cumulative totals (never plateau)
 	flowMu       sync.RWMutex
 	flowSamples  []flowSample
+	cumOutBytes  uint64
+	cumInBytes   uint64
+	cumOutPkts   uint64
+	cumInPkts    uint64
 	procTotals   map[int32]*procNetAccum
 	activeConns  int
 	connsByPID   map[int32]int
+
+	// Cached proxy config detection
+	proxyMu   sync.RWMutex
+	proxyInfo model.ProxyConfigInfo
 
 	// Live capture status & backend control
 	statusMu        sync.RWMutex
@@ -117,7 +128,17 @@ type procNetAccum struct {
 type platformCapture interface {
 	IsAdmin() bool
 	ListInterfaces() []model.InterfaceInfo
-	StartCapture(ctx context.Context, preferredMode string, iface string, onPacket func(rawIP []byte), onConnEvent func(ev model.PacketEvent)) (mode string, modeLabel string, activeIface string, hint string)
+	DetectProxy() model.ProxyConfigInfo
+	ReadNICRates() (outBps, inBps float64, ok bool)
+	StartCapture(
+		ctx context.Context,
+		preferredMode string,
+		iface string,
+		selfPort uint16,
+		onPacket func(rawIP []byte),
+		onConnEvent func(ev model.PacketEvent),
+		onModeUpdate func(mode, modeLabel, hint string),
+	) (mode string, modeLabel string, activeIface string, hint string)
 	LookupOwner(transport, localIP string, localPort uint16, remoteIP string, remotePort uint16) (model.SocketOwner, bool)
 	ActiveConnections() []model.SocketOwner
 }
@@ -156,6 +177,16 @@ func NewEngine(geoResolver *geo.Resolver, demoMode bool) *Engine {
 	return e
 }
 
+func (e *Engine) SetSelfPort(port uint16) {
+	e.selfPort.Store(uint32(port))
+}
+
+func (e *Engine) GetProxyInfo() model.ProxyConfigInfo {
+	e.proxyMu.RLock()
+	defer e.proxyMu.RUnlock()
+	return e.proxyInfo
+}
+
 func (e *Engine) Start(preferredMode string, iface string) {
 	e.statusMu.Lock()
 	if e.captureCancel != nil {
@@ -168,18 +199,41 @@ func (e *Engine) Start(preferredMode string, iface string) {
 	if e.demoMode {
 		e.statusMu.Lock()
 		e.mode = "demo"
-		e.modeLabel = "演示模拟抓包 (Demo)"
+		e.modeLabel = "演示模式 (Demo)"
 		e.isAdmin = true
-		e.activeInterface = "WLAN · 192.168.1.108 (Demo)"
-		e.hint = "当前为交互式演示模式（展示真实解析引擎效果）。在 Windows 电脑上直接运行编译好的 exe（不加 --demo）即可实时监控本机。"
+		e.activeInterface = "WLAN / Ethernet (Demo)"
+		e.hint = "当前为演示模式（展示本机软件 → 本地代理 → Ferry Server 的完整链路）。在 Windows 上运行 exe（不加 --demo）即可监控真实流量。"
 		e.statusMu.Unlock()
+		e.proxyMu.Lock()
+		e.proxyInfo = model.ProxyConfigInfo{
+			SystemProxyEnabled: true,
+			SystemProxyServer:  "127.0.0.1:7890",
+			DetectedProxies: []model.ProxyProcessInfo{
+				{
+					PID:          7420,
+					ProcessName:  "mihomo-proxy.exe",
+					ListenPorts:  []uint16{7890},
+					ClientApps:   []string{"chrome.exe", "Code.exe", "python.exe", "Feishu.exe"},
+					UpstreamList: []string{"10.88.12.20:8443", "10.88.12.20:8080"},
+				},
+			},
+		}
+		e.proxyMu.Unlock()
 		go e.runDemoTraffic(ctx)
 		return
 	}
 
 	e.refreshLocalIPs()
 	isAdmin := e.backend.IsAdmin()
-	mode, label, activeIface, hint := e.backend.StartCapture(ctx, preferredMode, iface, e.handleRawIPPacket, e.ingestEvent)
+	selfPort := uint16(e.selfPort.Load())
+	onModeUpdate := func(newMode, newLabel, newHint string) {
+		e.statusMu.Lock()
+		e.mode = newMode
+		e.modeLabel = newLabel
+		e.hint = newHint
+		e.statusMu.Unlock()
+	}
+	mode, label, activeIface, hint := e.backend.StartCapture(ctx, preferredMode, iface, selfPort, e.handleRawIPPacket, e.ingestConnEvent, onModeUpdate)
 
 	e.statusMu.Lock()
 	e.isAdmin = isAdmin
@@ -189,7 +243,12 @@ func (e *Engine) Start(preferredMode string, iface string) {
 	e.hint = hint
 	e.statusMu.Unlock()
 
-	// Periodically refresh local IPs and active connection counts
+	// Refresh proxy info immediately
+	e.proxyMu.Lock()
+	e.proxyInfo = e.backend.DetectProxy()
+	e.proxyMu.Unlock()
+
+	// Periodically refresh local IPs, proxy chain, and active connection counts
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -210,6 +269,11 @@ func (e *Engine) Start(preferredMode string, iface string) {
 				e.activeConns = len(conns)
 				e.connsByPID = byPID
 				e.flowMu.Unlock()
+
+				pInfo := e.backend.DetectProxy()
+				e.proxyMu.Lock()
+				e.proxyInfo = pInfo
+				e.proxyMu.Unlock()
 			}
 		}
 	}()
@@ -240,6 +304,10 @@ func (e *Engine) Clear() {
 
 	e.flowMu.Lock()
 	e.flowSamples = e.flowSamples[:0]
+	e.cumOutBytes = 0
+	e.cumInBytes = 0
+	e.cumOutPkts = 0
+	e.cumInPkts = 0
 	e.procTotals = make(map[int32]*procNetAccum)
 	e.flowMu.Unlock()
 }
@@ -492,6 +560,37 @@ func (e *Engine) resolveDomainForEvent(ev *model.PacketEvent) {
 	}
 }
 
+// ingestConnEvent enriches connection/EStats events with domain resolution, GeoIP, and interface names.
+func (e *Engine) ingestConnEvent(ev model.PacketEvent) {
+	if e.paused.Load() {
+		return
+	}
+	e.mu.RLock()
+	hideSelf := e.settings.HideSelfTraffic
+	e.mu.RUnlock()
+	if hideSelf && ev.PID == e.selfPID {
+		return
+	}
+	if ev.IsProxyLocal {
+		ev.InterfaceName = fmt.Sprintf("本地代理 (127.0.0.1:%d)", ev.RemotePort)
+		ev.Geo = model.GeoInfo{Country: "本机代理回环", CountryCode: "LO", Org: "Local Proxy", Category: "Loopback"}
+		if ev.Domain == "" {
+			ev.Domain = fmt.Sprintf("127.0.0.1:%d", ev.RemotePort)
+		}
+	} else {
+		if ev.Domain == "" {
+			e.resolveDomainForEvent(&ev)
+		}
+		if ev.Geo.Country == "" {
+			ev.Geo = e.geoResolver.Lookup(ev.RemoteIP, ev.Domain)
+		}
+		if ev.InterfaceName == "" {
+			ev.InterfaceName = e.interfaceForLocalIP(ev.LocalIP)
+		}
+	}
+	e.ingestEvent(ev)
+}
+
 func (e *Engine) ingestEvent(ev model.PacketEvent) {
 	if e.paused.Load() {
 		return
@@ -540,25 +639,37 @@ func (e *Engine) ingestEvent(ev model.PacketEvent) {
 
 	e.flowMu.Lock()
 	e.flowSamples = append(e.flowSamples, flowSample{
-		ts:          ev.Timestamp,
-		direction:   ev.Direction,
-		ifaceName:   ev.InterfaceName,
-		localIP:     ev.LocalIP,
-		remoteIP:    ev.RemoteIP,
-		remotePort:  ev.RemotePort,
-		domain:      ev.Domain,
-		pid:         ev.PID,
-		processName: ev.ProcessName,
-		destKey:     destKey,
-		destSub:     destSub,
-		regionKey:   regionKey,
-		regionSub:   regionSub,
-		regionCat:   ev.Geo.Category,
-		protocol:    ev.Protocol,
-		bytes:       uint64(ev.Size),
+		ts:           ev.Timestamp,
+		direction:    ev.Direction,
+		isProxyLocal: ev.IsProxyLocal,
+		sizeEst:      ev.SizeEstimated,
+		ifaceName:    ev.InterfaceName,
+		localIP:      ev.LocalIP,
+		remoteIP:     ev.RemoteIP,
+		remotePort:   ev.RemotePort,
+		domain:       ev.Domain,
+		pid:          ev.PID,
+		processName:  ev.ProcessName,
+		destKey:      destKey,
+		destSub:      destSub,
+		regionKey:    regionKey,
+		regionSub:    regionSub,
+		regionCat:    ev.Geo.Category,
+		protocol:     ev.Protocol,
+		bytes:        uint64(ev.Size),
 	})
-	if len(e.flowSamples) > 25000 {
-		cutoff := time.Now().Add(-300 * time.Second).UnixMilli()
+	// Unbounded cumulative totals (external/LAN only — never double-count local 127.0.0.1 proxy hop)
+	if !ev.IsProxyLocal {
+		if ev.Direction == "out" {
+			e.cumOutBytes += uint64(ev.Size)
+			e.cumOutPkts++
+		} else {
+			e.cumInBytes += uint64(ev.Size)
+			e.cumInPkts++
+		}
+	}
+	if len(e.flowSamples) > 60000 {
+		cutoff := time.Now().Add(-600 * time.Second).UnixMilli()
 		idx := 0
 		for idx < len(e.flowSamples) && e.flowSamples[idx].ts < cutoff {
 			idx++
@@ -566,7 +677,7 @@ func (e *Engine) ingestEvent(ev model.PacketEvent) {
 		if idx > 0 {
 			e.flowSamples = append([]flowSample(nil), e.flowSamples[idx:]...)
 		} else {
-			e.flowSamples = e.flowSamples[len(e.flowSamples)-18000:]
+			e.flowSamples = e.flowSamples[len(e.flowSamples)-45000:]
 		}
 	}
 
@@ -616,6 +727,9 @@ func (e *Engine) GetNetworkSummary() metrics.NetworkSummary {
 		if s.ts < rateWindowStart {
 			break
 		}
+		if s.isProxyLocal {
+			continue
+		}
 		pktCount++
 		if s.direction == "out" {
 			outBytes += s.bytes
@@ -627,6 +741,21 @@ func (e *Engine) GetNetworkSummary() metrics.NetworkSummary {
 			if s.pid > 0 {
 				pidRateIn[s.pid] += s.bytes
 			}
+		}
+	}
+
+	outBps := float64(outBytes) / 2.0
+	inBps := float64(inBytes) / 2.0
+
+	// In non-admin connection-only mode, read real NIC octets via Windows GetIfTable
+	// so the header throughput bar always shows authentic live network speed!
+	e.statusMu.RLock()
+	curMode := e.mode
+	e.statusMu.RUnlock()
+	if curMode == "connections_only" && !e.demoMode {
+		if nicOut, nicIn, ok := e.backend.ReadNICRates(); ok {
+			outBps = nicOut
+			inBps = nicIn
 		}
 	}
 
@@ -653,8 +782,8 @@ func (e *Engine) GetNetworkSummary() metrics.NetworkSummary {
 	}
 
 	return metrics.NetworkSummary{
-		OutBps:        float64(outBytes) / 2.0,
-		InBps:         float64(inBytes) / 2.0,
+		OutBps:        outBps,
+		InBps:         inBps,
 		PacketsPerSec: float64(pktCount) / 2.0,
 		ActiveConns:   e.activeConns,
 		ByPID:         byPID,
@@ -716,8 +845,14 @@ func (e *Engine) GetPacketDetail(id uint64) (*model.PacketDetail, bool) {
 }
 
 func matchPacket(p *model.PacketEvent, dir, protoUp, procLow string, pid int32, minSize int, searchLow string) bool {
-	if dir != "" && dir != "all" && p.Direction != dir {
-		return false
+	if dir == "proxy" {
+		if !p.IsProxyLocal {
+			return false
+		}
+	} else if dir != "" && dir != "all" {
+		if p.IsProxyLocal || p.Direction != dir {
+			return false
+		}
 	}
 	if protoUp != "" && protoUp != "ALL" && strings.ToUpper(p.Protocol) != protoUp && strings.ToUpper(p.Transport) != protoUp {
 		return false
@@ -996,21 +1131,21 @@ func (e *Engine) runDemoTraffic(ctx context.Context) {
 	}
 
 	flows := []demoFlow{
-		// Ferry Server traffic (via Ethernet / VPN-TUN)
-		{14820, "ferry-client.exe", `C:\Tools\Ferry\ferry-client.exe`, "Ethernet (公司内网)", "10.20.4.55", "10.88.12.20", 8443, "ferry.corp.internal", "tls_data", "", "", 1280, 4200, 93, 20},
-		{14820, "ferry-client.exe", `C:\Tools\Ferry\ferry-client.exe`, "Ethernet (公司内网)", "10.20.4.55", "10.88.12.20", 8080, "ferry.corp.internal", "http", "/api/ferry/upload/chunk?id=f829a", `{"file":"report_q4.zip","chunk":14,"size":4096}`, 380, 740, 88, 10},
-		{11204, "Code.exe", `C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe`, "VPN-TUN", "100.64.12.8", "10.88.12.20", 9443, "ferry-git.corp.internal", "tls_ch", "", "", 540, 1480, 82, 8},
+		// Local apps -> local proxy (127.0.0.1:7890)
+		{9412, "chrome.exe", `C:\Program Files\Google\Chrome\Application\chrome.exe`, "本地代理 (127.0.0.1:7890)", "127.0.0.1", "127.0.0.1", 7890, "127.0.0.1:7890", "tls_data", "", "", 1200, 4200, 75, 16},
+		{11204, "Code.exe", `C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe`, "本地代理 (127.0.0.1:7890)", "127.0.0.1", "127.0.0.1", 7890, "127.0.0.1:7890", "tls_data", "", "", 800, 2600, 70, 12},
+		{14820, "python.exe", `C:\Users\dev\venv\python.exe`, "本地代理 (127.0.0.1:7890)", "127.0.0.1", "127.0.0.1", 7890, "127.0.0.1:7890", "tls_data", "", "", 950, 3200, 88, 10},
 
-		// Normal work apps across WLAN & VPN
-		{9412, "chrome.exe", `C:\Program Files\Google\Chrome\Application\chrome.exe`, "WLAN", "192.168.1.108", "142.250.190.46", 443, "www.google.com", "quic", "", "", 580, 1420, 45, 13},
-		{9412, "chrome.exe", `C:\Program Files\Google\Chrome\Application\chrome.exe`, "WLAN", "192.168.1.108", "140.82.112.6", 443, "api.github.com", "tls_ch", "", "", 512, 1380, 52, 11},
-		{11204, "Code.exe", `C:\Users\dev\AppData\Local\Programs\Microsoft VS Code\Code.exe`, "VPN-TUN", "100.64.12.8", "140.82.114.21", 443, "api.githubcopilot.com", "tls_data", "", "", 640, 1980, 60, 10},
-		{6180, "WeChat.exe", `C:\Program Files\Tencent\WeChat\WeChat.exe`, "WLAN", "192.168.1.108", "183.232.95.14", 443, "szshort.weixin.qq.com", "tls_data", "", "", 220, 1180, 55, 8},
-		{15904, "Feishu.exe", `C:\Users\dev\AppData\Local\Feishu\Feishu.exe`, "WLAN", "192.168.1.108", "110.43.82.19", 443, "internal-api-lark.feishu.cn", "tls_ch", "", "", 380, 1320, 58, 9},
-		{17220, "OneDrive.exe", `C:\Users\dev\AppData\Local\Microsoft\OneDrive\OneDrive.exe`, "WLAN", "192.168.1.108", "52.109.12.24", 443, "my.microsoftpersonalcontent.com", "tls_data", "", "", 1150, 3650, 91, 10},
-		{2044, "svchost.exe", `C:\Windows\System32\svchost.exe`, "WLAN", "192.168.1.108", "20.42.65.92", 443, "v10.events.data.microsoft.com", "tls_ch", "", "", 320, 940, 82, 7},
-		{2044, "svchost.exe", `C:\Windows\System32\svchost.exe`, "WLAN", "192.168.1.108", "223.5.5.5", 53, "ferry.corp.internal", "dns", "", "", 74, 118, 50, 6},
-		{8824, "python.exe", `C:\Users\dev\venv\python.exe`, "WLAN", "192.168.1.108", "47.95.164.112", 9090, "", "tls_data", "", "", 740, 1520, 88, 6},
+		// Proxy -> Ferry Server (via Ethernet / VPN-TUN)
+		{7420, "mihomo-proxy.exe", `C:\Tools\Proxy\mihomo-proxy.exe`, "Ethernet (公司内网)", "10.20.4.55", "10.88.12.20", 8443, "ferry.corp.internal", "tls_data", "", "", 1800, 5200, 86, 22},
+		{7420, "mihomo-proxy.exe", `C:\Tools\Proxy\mihomo-proxy.exe`, "Ethernet (公司内网)", "10.20.4.55", "10.88.12.20", 8080, "ferry.corp.internal", "http", "/api/ferry/tunnel/push", `{"stream":"proxy_fwd","chunks":12,"bytes":4096}`, 420, 860, 85, 8},
+		{7420, "mihomo-proxy.exe", `C:\Tools\Proxy\mihomo-proxy.exe`, "Ethernet (公司内网)", "10.20.4.55", "140.82.112.6", 443, "api.github.com", "tls_ch", "", "", 540, 1480, 58, 10},
+
+		// Direct LAN / office traffic
+		{6180, "WeChat.exe", `C:\Program Files\Tencent\WeChat\WeChat.exe`, "WLAN", "192.168.1.108", "183.232.95.14", 443, "szshort.weixin.qq.com", "tls_data", "", "", 220, 1180, 55, 7},
+		{15904, "Feishu.exe", `C:\Users\dev\AppData\Local\Feishu\Feishu.exe`, "WLAN", "192.168.1.108", "110.43.82.19", 443, "internal-api-lark.feishu.cn", "tls_ch", "", "", 380, 1320, 58, 8},
+		{2044, "svchost.exe", `C:\Windows\System32\svchost.exe`, "WLAN", "192.168.1.108", "223.5.5.5", 53, "ferry.corp.internal", "dns", "", "", 74, 118, 50, 5},
+		{8824, "python.exe", `C:\Users\dev\venv\python.exe`, "WLAN", "192.168.1.108", "47.95.164.112", 9090, "", "tls_data", "", "", 740, 1520, 88, 5},
 	}
 
 	var weighted []demoFlow
@@ -1088,6 +1223,10 @@ func (e *Engine) runDemoTraffic(ctx context.Context) {
 			ev.Timestamp = time.Now().UnixMilli()
 		}
 		ev.InterfaceName = f.iface
+		ev.IsProxyLocal = f.localIP == "127.0.0.1" && f.dstIP == "127.0.0.1"
+		if ev.IsProxyLocal {
+			ev.Protocol = "PROXY"
+		}
 		if isOut {
 			ev.Direction = "out"
 			ev.LocalIP, ev.LocalPort = srcIP, srcPort

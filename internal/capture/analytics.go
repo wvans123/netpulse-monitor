@@ -141,6 +141,53 @@ func (e *Engine) DeleteWatchTarget(id string) []model.WatchTarget {
 	return snapshot
 }
 
+// QuickMarkFerryHost appends a host/IP/domain to the pinned Ferry Server watch rule in one click.
+func (e *Engine) QuickMarkFerryHost(host string) []model.WatchTarget {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return e.GetWatchTargets()
+	}
+	// Strip optional :port suffix if IPv4:port or domain:port
+	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
+		host = h
+	}
+
+	e.targetMu.Lock()
+	found := false
+	for i := range e.targets {
+		if e.targets[i].ID == "ferry-server" {
+			found = true
+			exists := false
+			for _, existing := range e.targets[i].Hosts {
+				if strings.EqualFold(existing, host) {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				e.targets[i].Hosts = append(e.targets[i].Hosts, host)
+			}
+			break
+		}
+	}
+	if !found {
+		e.targets = append([]model.WatchTarget{{
+			ID:     "ferry-server",
+			Name:   "Ferry Server",
+			Hosts:  []string{"ferry", host},
+			Pinned: true,
+		}}, e.targets...)
+	}
+	snapshot := make([]model.WatchTarget, len(e.targets))
+	copy(snapshot, e.targets)
+	e.targetMu.Unlock()
+
+	if !e.demoMode {
+		saveWatchTargets(snapshot)
+	}
+	return snapshot
+}
+
 func matchTarget(t model.WatchTarget, s flowSample) bool {
 	// If hosts specified, must match at least one host rule (IP, CIDR, or domain substring)
 	if len(t.Hosts) > 0 {
@@ -209,19 +256,32 @@ func matchTarget(t model.WatchTarget, s flowSample) bool {
 }
 
 // ComputeEgressStats returns comprehensive outbound interface/port/protocol/destination
-// analytics plus per-WatchTarget (e.g. Ferry Server) deep traffic breakdowns.
+// analytics plus Proxy Chain (Local Apps -> Proxy -> Upstream/Ferry) and per-WatchTarget breakdowns.
 func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 	if windowSec <= 0 {
 		windowSec = 300
 	}
 	now := time.Now().UnixMilli()
+	allTime := windowSec >= 36000
 	cutoff := int64(0)
-	if windowSec < 36000 {
+	if !allTime {
 		cutoff = now - int64(windowSec)*1000
 	}
 	rateCutoff := now - 2000
 
+	e.statusMu.RLock()
+	curMode := e.mode
+	e.statusMu.RUnlock()
+	realByteMode := curMode != "connections_only"
+
 	targets := e.GetWatchTargets()
+	proxyInfo := e.GetProxyInfo()
+
+	// Build fast lookup of detected proxy PIDs so we can group Proxy Chain cleanly
+	proxyPIDs := make(map[int32]bool)
+	for _, p := range proxyInfo.DetectedProxies {
+		proxyPIDs[p.PID] = true
+	}
 
 	type aggMap map[string]*model.BreakdownItem
 	addAgg := func(m aggMap, key, label, sub string, dir string, bytes uint64) {
@@ -245,6 +305,14 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 	byProc := make(aggMap)
 	byDest := make(aggMap)
 	byCat := make(aggMap)
+
+	// Proxy chain buckets:
+	// 1) localApps: local apps talking to 127.0.0.1 proxy OR direct non-proxy apps
+	// 2) proxyHops: local proxy process / exit NIC
+	// 3) upstreams: external / Ferry destinations
+	chainLocalApps := make(aggMap)
+	chainProxyHops := make(aggMap)
+	chainUpstreams := make(aggMap)
 
 	type targetAccum struct {
 		target        model.WatchTarget
@@ -276,12 +344,24 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 	}
 
 	var totalOut, totalIn, totalOutPkts, totalInPkts uint64
+	var localProxyTotal, localProxyPkts uint64
 
 	e.flowMu.RLock()
+	cumOutB, cumInB, cumOutP, cumInP := e.cumOutBytes, e.cumInBytes, e.cumOutPkts, e.cumInPkts
 	for i := len(e.flowSamples) - 1; i >= 0; i-- {
 		s := e.flowSamples[i]
 		if cutoff > 0 && s.ts < cutoff {
 			break
+		}
+
+		// Local App -> 127.0.0.1:proxyPort hop: show in ProxyChain.LocalApps without double-counting external egress
+		if s.isProxyLocal {
+			if s.direction == "out" {
+				localProxyTotal += s.bytes
+				localProxyPkts++
+				addAgg(chainLocalApps, s.processName, s.processName, fmt.Sprintf("→ 代理 :%d", s.remotePort), "out", s.bytes)
+			}
+			continue
 		}
 
 		if s.direction == "out" {
@@ -302,15 +382,32 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 
 			addAgg(byProto, s.protocol, s.protocol, "", "out", s.bytes)
 			addAgg(byProc, s.processName, s.processName, fmt.Sprintf("PID %d", s.pid), "out", s.bytes)
+			destWithPort := s.destKey
+			if s.remotePort > 0 && s.destKey == s.remoteIP {
+				destWithPort = fmt.Sprintf("%s:%d", s.remoteIP, s.remotePort)
+			}
 			addAgg(byDest, s.destKey, s.destKey, s.destSub, "out", s.bytes)
 			catLabel := categoryLabelCN(s.regionCat)
 			addAgg(byCat, s.regionCat, catLabel, s.regionKey, "out", s.bytes)
+
+			// Proxy chain mapping
+			if proxyPIDs[s.pid] {
+				addAgg(chainProxyHops, "proxy:"+s.processName, s.processName+" (本机代理)", ifaceKey, "out", s.bytes)
+			} else {
+				addAgg(chainLocalApps, s.processName, s.processName, "直连 · "+ifaceKey, "out", s.bytes)
+				addAgg(chainProxyHops, "nic:"+ifaceKey, ifaceKey+" (直连出口)", s.localIP, "out", s.bytes)
+			}
+			upSub := s.remoteIP
+			if s.remotePort > 0 {
+				upSub = fmt.Sprintf("%s:%d", s.remoteIP, s.remotePort)
+			}
+			addAgg(chainUpstreams, s.destKey, destWithPort, upSub, "out", s.bytes)
 		} else {
 			totalIn += s.bytes
 			totalInPkts++
 		}
 
-		// Evaluate against watched targets (both outbound and inbound so we compute upload/download ratio!)
+		// Evaluate against watched targets
 		for _, ta := range tAccs {
 			if !matchTarget(ta.target, s) {
 				continue
@@ -355,15 +452,38 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 	}
 	e.flowMu.RUnlock()
 
-	finalize := func(m aggMap, denom uint64, limit int) []model.BreakdownItem {
+	// For "累计全部" mode, use unbounded cumulative totals so counts never freeze when ring trims
+	if allTime {
+		if cumOutB > totalOut {
+			totalOut = cumOutB
+		}
+		if cumInB > totalIn {
+			totalIn = cumInB
+		}
+		if cumOutP > totalOutPkts {
+			totalOutPkts = cumOutP
+		}
+		if cumInP > totalInPkts {
+			totalInPkts = cumInP
+		}
+	}
+
+	finalize := func(m aggMap, denomBytes uint64, denomPkts uint64, limit int) []model.BreakdownItem {
 		list := make([]model.BreakdownItem, 0, len(m))
 		for _, it := range m {
-			if denom > 0 {
-				it.SharePct = round1(float64(it.Bytes) / float64(denom) * 100.0)
+			if realByteMode && denomBytes > 0 {
+				it.SharePct = round1(float64(it.Bytes) / float64(denomBytes) * 100.0)
+			} else if denomPkts > 0 {
+				it.SharePct = round1(float64(it.Packets) / float64(denomPkts) * 100.0)
 			}
 			list = append(list, *it)
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].Bytes > list[j].Bytes })
+		sort.Slice(list, func(i, j int) bool {
+			if realByteMode && list[i].Bytes != list[j].Bytes {
+				return list[i].Bytes > list[j].Bytes
+			}
+			return list[i].Packets > list[j].Packets
+		})
 		if limit > 0 && len(list) > limit {
 			list = list[:limit]
 		}
@@ -373,13 +493,14 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 	targetStats := make([]model.TargetTrafficStat, 0, len(tAccs))
 	for _, ta := range tAccs {
 		total := ta.outBytes + ta.inBytes
+		totalPkts := ta.outPackets + ta.inPackets
 		outShare := 0.0
 		if total > 0 {
 			outShare = round1(float64(ta.outBytes) / float64(total) * 100.0)
 		}
 		avgPkt := 0
 		largePct := 0.0
-		if ta.outPackets > 0 {
+		if ta.outPackets > 0 && realByteMode {
 			avgPkt = int(ta.outBytes / ta.outPackets)
 			largePct = round1(float64(ta.largeOutPkts) / float64(ta.outPackets) * 100.0)
 		}
@@ -395,7 +516,7 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 		risk := "low"
 		var notes []string
 		if ta.outBytes > 64*1024 && outShare >= 82 {
-			notes = append(notes, fmt.Sprintf("单向上传占比 %.0f%%（典型文件外传特征）", outShare))
+			notes = append(notes, fmt.Sprintf("单向上传占比 %.0f%%（明显上传特征）", outShare))
 			risk = "medium"
 		}
 		if ta.nonStdPort {
@@ -405,15 +526,15 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 			}
 		}
 		if ta.hasCleartext {
-			notes = append(notes, "存在 HTTP 明文传输内容（内容易被审计留存）")
+			notes = append(notes, "存在 HTTP 明文内容")
 			risk = "medium"
 		}
 		if cv, meanSec, bursts := detectBeaconIntervals(ta.outTimestamps); bursts >= 5 && cv < 0.22 {
-			notes = append(notes, fmt.Sprintf("存在规律心跳特征 (平均间隔 %.1fs, CV=%.2f)", meanSec, cv))
+			notes = append(notes, fmt.Sprintf("存在规律心跳 (每 %.1fs, CV=%.2f)", meanSec, cv))
 			risk = "high"
 		}
-		if len(notes) == 0 && total > 0 {
-			notes = append(notes, "流量形态常规，未见显著异常外传/心跳特征")
+		if len(notes) == 0 && totalPkts > 0 {
+			notes = append(notes, "流量形态常规，未见显著异常特征")
 		}
 
 		targetStats = append(targetStats, model.TargetTrafficStat{
@@ -427,9 +548,9 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 			AvgPacketSize:  avgPkt,
 			LargePacketPct: largePct,
 			OutSharePct:    outShare,
-			Protocols:      finalize(ta.protos, total, 6),
-			Ports:          finalize(ta.ports, total, 6),
-			Processes:      finalize(ta.procs, total, 6),
+			Protocols:      finalize(ta.protos, total, totalPkts, 6),
+			Ports:          finalize(ta.ports, total, totalPkts, 6),
+			Processes:      finalize(ta.procs, total, totalPkts, 6),
 			MatchedHosts:   hosts,
 			LastSeen:       ta.lastSeen,
 			RiskLevel:      risk,
@@ -442,20 +563,30 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 		outShareAll = round1(float64(totalOut) / float64(totalOut+totalIn) * 100.0)
 	}
 
+	chainAppDenomB := totalOut + localProxyTotal
+	chainAppDenomP := totalOutPkts + localProxyPkts
+
 	return model.EgressStats{
 		WindowSec:       windowSec,
+		RealByteMode:    realByteMode,
 		TotalOutBytes:   totalOut,
 		TotalInBytes:    totalIn,
 		TotalOutPackets: totalOutPkts,
 		TotalInPackets:  totalInPkts,
 		OutSharePct:     outShareAll,
-		ByInterface:     finalize(byIface, totalOut, 8),
-		ByPort:          finalize(byPort, totalOut, 10),
-		ByProtocol:      finalize(byProto, totalOut, 10),
-		ByProcess:       finalize(byProc, totalOut, 10),
-		ByDestination:   finalize(byDest, totalOut, 12),
-		ByCategory:      finalize(byCat, totalOut, 6),
+		ByInterface:     finalize(byIface, totalOut, totalOutPkts, 8),
+		ByPort:          finalize(byPort, totalOut, totalOutPkts, 10),
+		ByProtocol:      finalize(byProto, totalOut, totalOutPkts, 10),
+		ByProcess:       finalize(byProc, totalOut, totalOutPkts, 10),
+		ByDestination:   finalize(byDest, totalOut, totalOutPkts, 15),
+		ByCategory:      finalize(byCat, totalOut, totalOutPkts, 6),
 		Targets:         targetStats,
+		ProxyChain: model.ProxyChainSummary{
+			Proxy:     proxyInfo,
+			LocalApps: finalize(chainLocalApps, chainAppDenomB, chainAppDenomP, 8),
+			ProxyHops: finalize(chainProxyHops, totalOut, totalOutPkts, 6),
+			Upstreams: finalize(chainUpstreams, totalOut, totalOutPkts, 10),
+		},
 	}
 }
 
@@ -503,6 +634,9 @@ func (e *Engine) ComputeAnomalyReport(windowSec int) model.AnomalyReport {
 		s := e.flowSamples[i]
 		if s.ts < cutoff {
 			break
+		}
+		if s.isProxyLocal {
+			continue
 		}
 		key := s.processName + "|" + s.destKey
 		g, ok := groups[key]

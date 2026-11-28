@@ -86,6 +86,8 @@ type PacketEvent struct {
 	DomainSource   string         `json:"domainSource,omitempty"`
 	Geo            GeoInfo        `json:"geo"`
 	Size           int            `json:"size"`
+	SizeEstimated  bool           `json:"sizeEstimated,omitempty"` // true only when non-admin connection fallback has no byte count
+	IsProxyLocal   bool           `json:"isProxyLocal,omitempty"`  // true for local app -> 127.0.0.1:proxyPort hop
 	PayloadSize    int            `json:"payloadSize"`
 	PID            int32          `json:"pid"`
 	ProcessName    string         `json:"processName"`
@@ -255,6 +257,31 @@ type SocketOwner struct {
 	State       string
 }
 
+type ProxyConfigInfo struct {
+	SystemProxyEnabled bool     `json:"systemProxyEnabled"`
+	SystemProxyServer  string   `json:"systemProxyServer,omitempty"`
+	PACUrl             string   `json:"pacUrl,omitempty"`
+	EnvProxy           string   `json:"envProxy,omitempty"`
+	DetectedProxies    []ProxyProcessInfo `json:"detectedProxies,omitempty"`
+}
+
+type ProxyProcessInfo struct {
+	PID          int32    `json:"pid"`
+	ProcessName  string   `json:"processName"`
+	ListenPorts  []uint16 `json:"listenPorts"`
+	ClientApps   []string `json:"clientApps,omitempty"`
+	UpstreamList []string `json:"upstreamList,omitempty"`
+	OutBytes     uint64   `json:"outBytes"`
+	InBytes      uint64   `json:"inBytes"`
+}
+
+type ProxyChainSummary struct {
+	Proxy       ProxyConfigInfo `json:"proxy"`
+	LocalApps   []BreakdownItem `json:"localApps"`   // Apps talking to local proxy (127.0.0.1) or direct
+	ProxyHops   []BreakdownItem `json:"proxyHops"`   // Proxy processes / exit interfaces
+	Upstreams   []BreakdownItem `json:"upstreams"`   // Upstream destinations (Ferry Server, remote IPs/domains)
+}
+
 // ==================== EGRESS ANALYTICS & WATCHED TARGETS ====================
 
 type WatchTarget struct {
@@ -300,6 +327,7 @@ type TargetTrafficStat struct {
 
 type EgressStats struct {
 	WindowSec       int                 `json:"windowSec"`
+	RealByteMode    bool                `json:"realByteMode"` // false only in non-admin connection-only fallback
 	TotalOutBytes   uint64              `json:"totalOutBytes"`
 	TotalInBytes    uint64              `json:"totalInBytes"`
 	TotalOutPackets uint64              `json:"totalOutPackets"`
@@ -312,6 +340,7 @@ type EgressStats struct {
 	ByDestination   []BreakdownItem     `json:"byDestination"`
 	ByCategory      []BreakdownItem     `json:"byCategory"`
 	Targets         []TargetTrafficStat `json:"targets"`
+	ProxyChain      ProxyChainSummary   `json:"proxyChain"`
 }
 
 // ==================== RITA-STYLE TRAFFIC ANOMALY AUDIT ====================

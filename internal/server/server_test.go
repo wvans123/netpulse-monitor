@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -30,7 +31,7 @@ func TestDemoEndpointsEndToEnd(t *testing.T) {
 	webFS := fstest.MapFS{
 		"index.html": {Data: []byte("<html><body>NetPulse</body></html>")},
 	}
-	srv := New(col, eng, webFS)
+	srv := New(col, eng, webFS, nil)
 	h := srv.Handler()
 
 	doGet := func(target string) *httptest.ResponseRecorder {
@@ -130,8 +131,16 @@ func TestDemoEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("expected demo anomaly audit signals: checked=%d signals=%d", rep.CheckedFlows, len(rep.Signals))
 	}
 
-	// 7. Pause / Resume POST
-	for _, path := range []string{"/api/capture/pause", "/api/capture/resume"} {
+	// 7. /api/targets/quick-ferry & /api/shutdown
+	reqQF := httptest.NewRequest(http.MethodPost, "/api/targets/quick-ferry", strings.NewReader(`{"host":"10.99.88.77:8443"}`))
+	recQF := httptest.NewRecorder()
+	h.ServeHTTP(recQF, reqQF)
+	if recQF.Code != 200 || !strings.Contains(recQF.Body.String(), "10.99.88.77") {
+		t.Fatalf("quick-ferry failed: code=%d body=%s", recQF.Code, recQF.Body.String())
+	}
+
+	// 8. Pause / Resume / Shutdown POST
+	for _, path := range []string{"/api/capture/pause", "/api/capture/resume", "/api/shutdown"} {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
 		r := httptest.NewRecorder()
 		h.ServeHTTP(r, req)

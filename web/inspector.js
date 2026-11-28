@@ -90,9 +90,9 @@ export function renderPacketInspector(container, detail, callbacks = {}) {
     <div class="insp-block">
       <div class="insp-head">
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-          <span class="tag ${detail.direction}">${dirLabel}</span>
+          <span class="tag ${detail.isProxyLocal ? 'proxy' : detail.direction}">${detail.isProxyLocal ? '本地代理' : dirLabel}</span>
           <span class="tag accent">${escapeHtml(detail.protocol)}</span>
-          <span class="tag">${formatBytes(detail.size)} (${detail.size} B)</span>
+          <span class="tag">${detail.sizeEstimated ? '仅连接记录(需管理员)' : formatBytes(detail.size) + ' (' + detail.size + ' B)'}</span>
           ${detail.interfaceName ? `<span class="tag">${escapeHtml(detail.interfaceName)}</span>` : ''}
         </div>
         <span class="muted-xs">${formatTime(detail.timestamp)}</span>
