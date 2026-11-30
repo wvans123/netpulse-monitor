@@ -87,17 +87,24 @@ func TestWatchTargetCIDRAndUpsert(t *testing.T) {
 	eng.UpsertWatchTarget(model.WatchTarget{
 		ID:    "ferry-server",
 		Name:  "Ferry Server",
-		Hosts: []string{"10.88.12.0/24", "ferry"},
+		Hosts: []string{"10.88.12.0/24", "https://ferry.example.com/"},
 		Ports: []uint16{8443},
 	})
-	matched := matchTarget(eng.GetWatchTargets()[0], flowSample{
+	got := eng.GetWatchTargets()[0]
+	if len(got.Hosts) < 2 || got.Hosts[1] != "ferry.example.com" {
+		t.Fatalf("expected normalized host 'ferry.example.com', got %+v", got.Hosts)
+	}
+	matched := matchTarget(got, []string{"203.0.113.55"}, flowSample{
 		remoteIP:   "10.88.12.99",
 		remotePort: 8443,
 	})
 	if !matched {
 		t.Fatal("expected CIDR+Port rule to match")
 	}
-	if matchTarget(eng.GetWatchTargets()[0], flowSample{remoteIP: "10.88.12.99", remotePort: 443}) {
+	if !matchTarget(got, []string{"203.0.113.55"}, flowSample{remoteIP: "203.0.113.55", remotePort: 8443}) {
+		t.Fatal("expected resolved target IP to match")
+	}
+	if matchTarget(got, nil, flowSample{remoteIP: "10.88.12.99", remotePort: 443}) {
 		t.Fatal("expected mismatched port to not match")
 	}
 }

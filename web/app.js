@@ -597,15 +597,20 @@ function renderOverview(eg) {
     ferryBody.innerHTML = `<div class="muted">暂无追踪目标</div>`;
   } else if (activeTs.outPackets === 0 && activeTs.inPackets === 0) {
     const rulesText = (activeTs.target.hosts || []).join(', ') || '未设置';
+    const resolvedText = activeTs.resolvedIps?.length ? ` → 已自动解析 IP: ${activeTs.resolvedIps.join(', ')}` : '';
     ferryBody.innerHTML = `
       <div class="ferry-empty">
         <div>
-          <strong>暂未匹配到「${escapeHtml(activeTs.target.name)}」流量</strong>（当前匹配规则：<code style="font-family:var(--mono)">${escapeHtml(rulesText)}</code>）
-          <div class="muted" style="margin-top:4px">如果你的代理是直接按 IP 连向 Ferry Server，请直接在上方的「③ 外部目标」里找到对应服务器点「设为 Ferry」，或点右上角「编辑地址」填入 IP / 网段。</div>
+          <strong>暂未匹配到「${escapeHtml(activeTs.target.name)}」流量</strong>（规则：<code style="font-family:var(--mono)">${escapeHtml(rulesText)}${escapeHtml(resolvedText)}</code>）
+          <div class="muted" style="margin-top:4px">请点右上角「编辑地址」粘贴服务器网址/域名/IP（会自动解析其 IP），或在上方的「③ 外部目标」中点「设为 Ferry」；产生访问后此处会自动统计。</div>
         </div>
       </div>
     `;
   } else {
+    const rulesBar = [
+      (activeTs.target.hosts || []).length ? `规则: ${activeTs.target.hosts.join(', ')}` : '',
+      activeTs.resolvedIps?.length ? `已解析 IP: ${activeTs.resolvedIps.slice(0, 4).join(', ')}` : '',
+    ].filter(Boolean).join(' · ');
     const renderMini = (items) => {
       if (!items?.length) return `<div class="muted">暂无</div>`;
       return items.slice(0, 4).map((x) => `
@@ -616,6 +621,7 @@ function renderOverview(eg) {
       `).join('');
     };
     ferryBody.innerHTML = `
+      ${rulesBar ? `<div class="muted" style="font-family:var(--mono);font-size:11px">${escapeHtml(rulesBar)}</div>` : ''}
       <div class="ferry-kpis">
         <div class="fk-box">
           <div class="fk-k">发往 ${escapeHtml(activeTs.target.name)} (外发)</div>

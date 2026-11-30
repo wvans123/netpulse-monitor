@@ -130,9 +130,9 @@
             <input type="text" id="tfName" class="input-clean" placeholder="例如: Ferry Server" required />
           </label>
           <label class="field">
-            <span>服务器 IP / 网段 / 域名关键字（逗号分隔）</span>
-            <input type="text" id="tfHosts" class="input-clean" placeholder="例如: 10.88.12.20, 10.88.0.0/16, ferry" />
-            <small class="muted">不确定 IP？直接取消后，在首页「外部目标」里找到代理连向的 IP 点「★ 设为 Ferry」即可</small>
+            <span>服务器网址 / 域名 / IP / 网段（逗号分隔）</span>
+            <input type="text" id="tfHosts" class="input-clean" placeholder="例如: https://ferry.example.com/ 或 10.88.12.20" />
+            <small class="muted">支持直接粘贴完整网址（自动提取域名并解析其 IP 匹配所有连接），也可在首页「③ 外部目标」点「设为 Ferry」</small>
           </label>
           <label class="field">
             <span>限定端口（可选，留空匹配所有端口）</span>

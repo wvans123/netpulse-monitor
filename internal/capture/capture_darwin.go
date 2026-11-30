@@ -109,6 +109,10 @@ func (d *darwinCapture) ReadNICRates() (float64, float64, bool) {
 	return 0, 0, false
 }
 
+func (d *darwinCapture) ReadDNSCache() map[string]string {
+	return nil
+}
+
 func (d *darwinCapture) StartCapture(
 	ctx context.Context,
 	preferredMode string,

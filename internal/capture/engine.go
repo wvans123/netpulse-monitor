@@ -73,14 +73,16 @@ type Engine struct {
 	settings model.AppSettings
 
 	// Watched target rules (e.g. Ferry Server, Intranet, custom IPs/domains)
-	targetMu sync.RWMutex
-	targets  []model.WatchTarget
+	targetMu  sync.RWMutex
+	targets   []model.WatchTarget
+	targetIPs map[string][]string
 
-	// Passive DNS & SNI caches
-	dnsMu       sync.RWMutex
-	ipToDomain  map[string]string
-	ipPortToSNI map[string]string
-	rdnsPending map[string]bool
+	// Passive DNS & per-connection SNI/HTTP-CONNECT caches
+	dnsMu           sync.RWMutex
+	ipToDomain      map[string]string
+	ipPortToSNI     map[string]string
+	connTupleToHost map[string]string
+	rdnsPending     map[string]bool
 
 	// Local machine IPs -> Interface name for direction & egress NIC attribution
 	localIPMu      sync.RWMutex
@@ -130,6 +132,7 @@ type platformCapture interface {
 	ListInterfaces() []model.InterfaceInfo
 	DetectProxy() model.ProxyConfigInfo
 	ReadNICRates() (outBps, inBps float64, ok bool)
+	ReadDNSCache() map[string]string
 	StartCapture(
 		ctx context.Context,
 		preferredMode string,
@@ -156,10 +159,12 @@ func NewEngine(geoResolver *geo.Resolver, demoMode bool) *Engine {
 		selfPID:        int32(os.Getpid()),
 		packets:        make([]model.PacketEvent, 0, 1024),
 		packetLookup:   make(map[uint64]*model.PacketEvent, 1024),
-		targets:        initTargets,
-		ipToDomain:     make(map[string]string),
-		ipPortToSNI:    make(map[string]string),
-		rdnsPending:    make(map[string]bool),
+		targets:         initTargets,
+		targetIPs:       make(map[string][]string),
+		ipToDomain:      make(map[string]string),
+		ipPortToSNI:     make(map[string]string),
+		connTupleToHost: make(map[string]string),
+		rdnsPending:     make(map[string]bool),
 		localIPs:       make(map[string]bool),
 		localIPToIface: make(map[string]string),
 		flowSamples:    make([]flowSample, 0, 2048),
@@ -243,19 +248,31 @@ func (e *Engine) Start(preferredMode string, iface string) {
 	e.hint = hint
 	e.statusMu.Unlock()
 
-	// Refresh proxy info immediately
+	// Refresh proxy info, OS DNS cache, and target domain IPs immediately
 	e.proxyMu.Lock()
 	e.proxyInfo = e.backend.DetectProxy()
 	e.proxyMu.Unlock()
 
-	// Periodically refresh local IPs, proxy chain, and active connection counts
+	go func() {
+		e.syncOSDNSCache()
+		e.RefreshTargetIPs()
+	}()
+
+	// Periodically refresh local IPs, proxy chain, OS DNS cache, target IPs, and active connection counts
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
+		dnsTick := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+		defer dnsTick.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-dnsTick.C:
+				go func() {
+					e.syncOSDNSCache()
+					e.RefreshTargetIPs()
+				}()
 			case <-ticker.C:
 				e.refreshLocalIPs()
 				conns := e.backend.ActiveConnections()
@@ -277,6 +294,23 @@ func (e *Engine) Start(preferredMode string, iface string) {
 			}
 		}
 	}()
+}
+
+func (e *Engine) syncOSDNSCache() {
+	if e.demoMode || e.backend == nil {
+		return
+	}
+	cached := e.backend.ReadDNSCache()
+	if len(cached) == 0 {
+		return
+	}
+	e.dnsMu.Lock()
+	for ip, dom := range cached {
+		if ip != "" && dom != "" {
+			e.ipToDomain[ip] = dom
+		}
+	}
+	e.dnsMu.Unlock()
 }
 
 func (e *Engine) Stop() {
@@ -471,16 +505,26 @@ func (e *Engine) handleRawIPPacket(rawIP []byte) {
 		}
 	}
 
-	// Cache SNI / HTTP Host
+	// Cache SNI / HTTP Host / HTTP CONNECT per exact 4-tuple first (preserves target host even through a shared corporate HTTP proxy!)
 	if res.ExtractedHost != "" {
 		ev.Domain = res.ExtractedHost
 		ev.DomainSource = res.HostSource
 		if res.HostSource == "sni" || res.HostSource == "http" {
-			key := fmt.Sprintf("%s:%d", ev.RemoteIP, ev.RemotePort)
+			tupleKey := fmt.Sprintf("%d|%s:%d", ev.LocalPort, ev.RemoteIP, ev.RemotePort)
+			ipPortKey := fmt.Sprintf("%s:%d", ev.RemoteIP, ev.RemotePort)
+			isHTTPConnect := ev.Decoded != nil && ev.Decoded.HTTP != nil && ev.Decoded.HTTP.Method == "CONNECT"
+
 			e.dnsMu.Lock()
-			e.ipPortToSNI[key] = res.ExtractedHost
-			if _, exists := e.ipToDomain[ev.RemoteIP]; !exists {
-				e.ipToDomain[ev.RemoteIP] = res.ExtractedHost
+			if len(e.connTupleToHost) > 8000 {
+				e.connTupleToHost = make(map[string]string, 1024)
+			}
+			e.connTupleToHost[tupleKey] = res.ExtractedHost
+			// Do not poison shared proxy IP:Port mapping when HTTP CONNECT tunnels many sites through one proxy IP
+			if !isHTTPConnect {
+				e.ipPortToSNI[ipPortKey] = res.ExtractedHost
+				if _, exists := e.ipToDomain[ev.RemoteIP]; !exists {
+					e.ipToDomain[ev.RemoteIP] = res.ExtractedHost
+				}
 			}
 			e.dnsMu.Unlock()
 		}
@@ -515,8 +559,15 @@ func (e *Engine) handleRawIPPacket(rawIP []byte) {
 }
 
 func (e *Engine) resolveDomainForEvent(ev *model.PacketEvent) {
+	tupleKey := fmt.Sprintf("%d|%s:%d", ev.LocalPort, ev.RemoteIP, ev.RemotePort)
 	key := fmt.Sprintf("%s:%d", ev.RemoteIP, ev.RemotePort)
 	e.dnsMu.RLock()
+	if host, ok := e.connTupleToHost[tupleKey]; ok {
+		ev.Domain = host
+		ev.DomainSource = "sni"
+		e.dnsMu.RUnlock()
+		return
+	}
 	if sni, ok := e.ipPortToSNI[key]; ok {
 		ev.Domain = sni
 		ev.DomainSource = "sni"

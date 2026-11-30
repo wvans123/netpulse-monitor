@@ -60,6 +60,10 @@ func (w *windowsCapture) DetectProxy() model.ProxyConfigInfo {
 	return detectWindowsSystemProxy(w.mapper)
 }
 
+func (w *windowsCapture) ReadDNSCache() map[string]string {
+	return readWindowsDNSCache()
+}
+
 func (w *windowsCapture) ReadNICRates() (outBps, inBps float64, ok bool) {
 	outOct, inOct, ok := readWindowsNICOctets()
 	if !ok {

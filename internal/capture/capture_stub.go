@@ -15,6 +15,7 @@ func (s *stubCapture) IsAdmin() bool                         { return false }
 func (s *stubCapture) ListInterfaces() []model.InterfaceInfo { return nil }
 func (s *stubCapture) DetectProxy() model.ProxyConfigInfo    { return model.ProxyConfigInfo{} }
 func (s *stubCapture) ReadNICRates() (float64, float64, bool) { return 0, 0, false }
+func (s *stubCapture) ReadDNSCache() map[string]string        { return nil }
 func (s *stubCapture) LookupOwner(string, string, uint16, string, uint16) (model.SocketOwner, bool) {
 	return model.SocketOwner{}, false
 }

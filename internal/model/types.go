@@ -320,6 +320,7 @@ type TargetTrafficStat struct {
 	Ports          []BreakdownItem `json:"ports"`
 	Processes      []BreakdownItem `json:"processes"`
 	MatchedHosts   []string        `json:"matchedHosts"`
+	ResolvedIPs    []string        `json:"resolvedIps,omitempty"`
 	LastSeen       int64           `json:"lastSeen"`
 	RiskLevel      string          `json:"riskLevel"` // "low" | "medium" | "high"
 	RiskNotes      []string        `json:"riskNotes,omitempty"`

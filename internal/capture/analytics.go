@@ -90,11 +90,13 @@ func (e *Engine) UpsertWatchTarget(t model.WatchTarget) []model.WatchTarget {
 	if t.ID == "" {
 		t.ID = fmt.Sprintf("target-%d", time.Now().UnixMilli())
 	}
-	// Clean host entries
+	// Clean & normalize host entries (supports pasting full URLs like https://host.example.com/)
 	var hosts []string
+	seen := make(map[string]bool)
 	for _, h := range t.Hosts {
-		h = strings.TrimSpace(h)
-		if h != "" {
+		h = normalizeHostRule(h)
+		if h != "" && !seen[strings.ToLower(h)] {
+			seen[strings.ToLower(h)] = true
 			hosts = append(hosts, h)
 		}
 	}
@@ -118,8 +120,102 @@ func (e *Engine) UpsertWatchTarget(t model.WatchTarget) []model.WatchTarget {
 
 	if !e.demoMode {
 		saveWatchTargets(snapshot)
+		go e.RefreshTargetIPs()
 	}
 	return snapshot
+}
+
+// normalizeHostRule cleans full URLs (e.g. "https://ferry-mac.example.com/path")
+// into a pure hostname, IP, or CIDR rule while preserving valid CIDRs.
+func normalizeHostRule(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip URL scheme if pasted
+	for _, scheme := range []string{"https://", "http://", "socks5://", "socks4://", "wss://", "ws://"} {
+		if len(s) > len(scheme) && strings.EqualFold(s[:len(scheme)], scheme) {
+			s = s[len(scheme):]
+			break
+		}
+	}
+	// If it's a valid CIDR like 10.88.0.0/16, preserve it as-is
+	if _, _, err := net.ParseCIDR(s); err == nil {
+		return s
+	}
+	// Strip path / query / fragment after first '/'
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	// Strip optional userinfo user:pass@
+	if at := strings.LastIndexByte(s, '@'); at >= 0 {
+		s = s[at+1:]
+	}
+	// Strip optional :port (unless IPv6 literal)
+	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+		s = h
+	}
+	s = strings.Trim(s, "[] .")
+	return strings.TrimSpace(s)
+}
+
+// RefreshTargetIPs resolves domain rules in WatchTargets to IPv4/IPv6 addresses
+// (using both system DNS and local passive DNS cache) so raw-IP TCP/EStats connections still match!
+func (e *Engine) RefreshTargetIPs() {
+	targets := e.GetWatchTargets()
+	nextResolved := make(map[string][]string, len(targets))
+
+	// Also snapshot passive/Windows DNS cache (ip -> domain)
+	e.dnsMu.RLock()
+	ipDomCopy := make(map[string]string, len(e.ipToDomain))
+	for ip, dom := range e.ipToDomain {
+		ipDomCopy[ip] = dom
+	}
+	e.dnsMu.RUnlock()
+
+	for _, t := range targets {
+		ipSet := make(map[string]bool)
+		for _, rawRule := range t.Hosts {
+			rule := normalizeHostRule(rawRule)
+			if rule == "" || strings.Contains(rule, "/") || net.ParseIP(rule) != nil {
+				continue
+			}
+			rLow := strings.ToLower(rule)
+			// 1. Check already-known DNS cache entries matching this rule substring
+			for ip, dom := range ipDomCopy {
+				if strings.Contains(strings.ToLower(dom), rLow) {
+					ipSet[ip] = true
+				}
+			}
+			// 2. If it looks like a full domain name (contains '.'), resolve via OS DNS
+			if strings.Contains(rule, ".") && !strings.HasPrefix(rule, ".") {
+				if ips, err := net.LookupIP(rule); err == nil {
+					for _, ip := range ips {
+						ipStr := ip.String()
+						ipSet[ipStr] = true
+						// Also seed passive DNS map so packet rows display this exact hostname!
+						e.dnsMu.Lock()
+						if _, exists := e.ipToDomain[ipStr]; !exists {
+							e.ipToDomain[ipStr] = rule
+						}
+						e.dnsMu.Unlock()
+					}
+				}
+			}
+		}
+		if len(ipSet) > 0 {
+			ips := make([]string, 0, len(ipSet))
+			for ip := range ipSet {
+				ips = append(ips, ip)
+			}
+			sort.Strings(ips)
+			nextResolved[t.ID] = ips
+		}
+	}
+
+	e.targetMu.Lock()
+	e.targetIPs = nextResolved
+	e.targetMu.Unlock()
 }
 
 func (e *Engine) DeleteWatchTarget(id string) []model.WatchTarget {
@@ -141,15 +237,11 @@ func (e *Engine) DeleteWatchTarget(id string) []model.WatchTarget {
 	return snapshot
 }
 
-// QuickMarkFerryHost appends a host/IP/domain to the pinned Ferry Server watch rule in one click.
+// QuickMarkFerryHost appends a host/IP/domain/URL to the pinned Ferry Server watch rule in one click.
 func (e *Engine) QuickMarkFerryHost(host string) []model.WatchTarget {
-	host = strings.TrimSpace(host)
+	host = normalizeHostRule(host)
 	if host == "" {
 		return e.GetWatchTargets()
-	}
-	// Strip optional :port suffix if IPv4:port or domain:port
-	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
-		host = h
 	}
 
 	e.targetMu.Lock()
@@ -184,19 +276,34 @@ func (e *Engine) QuickMarkFerryHost(host string) []model.WatchTarget {
 
 	if !e.demoMode {
 		saveWatchTargets(snapshot)
+		go e.RefreshTargetIPs()
 	}
 	return snapshot
 }
 
-func matchTarget(t model.WatchTarget, s flowSample) bool {
-	// If hosts specified, must match at least one host rule (IP, CIDR, or domain substring)
+func matchTarget(t model.WatchTarget, resolvedIPs []string, s flowSample) bool {
+	// If hosts specified, match against exact IP, CIDR, resolved target IPs, or domain substring
 	if len(t.Hosts) > 0 {
 		matchedHost := false
 		remIP := net.ParseIP(s.remoteIP)
 		domLow := strings.ToLower(s.domain)
 		destLow := strings.ToLower(s.destKey)
-		for _, rule := range t.Hosts {
-			r := strings.TrimSpace(rule)
+
+		// Fast path: match resolved IP list from target domains
+		if s.remoteIP != "" && len(resolvedIPs) > 0 {
+			for _, rip := range resolvedIPs {
+				if rip == s.remoteIP {
+					matchedHost = true
+					break
+				}
+			}
+		}
+
+		for _, rawRule := range t.Hosts {
+			if matchedHost {
+				break
+			}
+			r := normalizeHostRule(rawRule)
 			if r == "" {
 				continue
 			}
@@ -275,6 +382,12 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 	realByteMode := curMode != "connections_only"
 
 	targets := e.GetWatchTargets()
+	e.targetMu.RLock()
+	resolvedMap := make(map[string][]string, len(e.targetIPs))
+	for k, v := range e.targetIPs {
+		resolvedMap[k] = append([]string(nil), v...)
+	}
+	e.targetMu.RUnlock()
 	proxyInfo := e.GetProxyInfo()
 
 	// Build fast lookup of detected proxy PIDs so we can group Proxy Chain cleanly
@@ -409,7 +522,7 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 
 		// Evaluate against watched targets
 		for _, ta := range tAccs {
-			if !matchTarget(ta.target, s) {
+			if !matchTarget(ta.target, resolvedMap[ta.target.ID], s) {
 				continue
 			}
 			if s.ts > ta.lastSeen {
@@ -552,6 +665,7 @@ func (e *Engine) ComputeEgressStats(windowSec int) model.EgressStats {
 			Ports:          finalize(ta.ports, total, totalPkts, 6),
 			Processes:      finalize(ta.procs, total, totalPkts, 6),
 			MatchedHosts:   hosts,
+			ResolvedIPs:    resolvedMap[ta.target.ID],
 			LastSeen:       ta.lastSeen,
 			RiskLevel:      risk,
 			RiskNotes:      notes,

@@ -3,12 +3,17 @@
 package capture
 
 import (
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"netpulse/internal/model"
@@ -366,4 +371,40 @@ func detectLocalProxyProcesses(mapper *windowsProcMapper) []model.ProxyProcessIn
 	}
 	sort.Slice(out, func(i, j int) bool { return len(out[i].ClientApps)+len(out[i].UpstreamList) > len(out[j].ClientApps)+len(out[j].UpstreamList) })
 	return out
+}
+
+// readWindowsDNSCache reads Windows' built-in DNS Resolver Cache (Get-DnsClientCache)
+// without Admin privileges or external network queries so already-open connections resolve to real domains!
+func readWindowsDNSCache() map[string]string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	script := `Get-DnsClientCache -ErrorAction SilentlyContinue | Where-Object { $_.Data -and $_.Entry -and ($_.Type -eq 1 -or $_.Type -eq 28) } | Select-Object Entry, Data | ConvertTo-Json -Compress`
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+
+	type dnsEntry struct {
+		Entry string `json:"Entry"`
+		Data  string `json:"Data"`
+	}
+	var list []dnsEntry
+	if err := json.Unmarshal(out, &list); err != nil {
+		// PowerShell ConvertTo-Json outputs a single object instead of array if only 1 record exists
+		var single dnsEntry
+		if json.Unmarshal(out, &single) == nil && single.Data != "" {
+			list = []dnsEntry{single}
+		}
+	}
+	res := make(map[string]string, len(list))
+	for _, it := range list {
+		ip := strings.TrimSpace(it.Data)
+		dom := strings.TrimRight(strings.TrimSpace(it.Entry), ".")
+		if net.ParseIP(ip) != nil && dom != "" {
+			res[ip] = dom
+		}
+	}
+	return res
 }
